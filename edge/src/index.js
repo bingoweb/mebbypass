@@ -134,7 +134,16 @@ export default {
           while (!closed) {
             const { value, done } = await reader.read();
             if (done) break;
-            if (value && value.byteLength) server.send(enc.xor(value));
+            if (value && value.byteLength) {
+              const ct = enc.xor(value);
+              const padLen = crypto.getRandomValues(new Uint8Array(1))[0];
+              const frame = new Uint8Array(2 + padLen + ct.length);
+              frame[0] = padLen >> 8;
+              frame[1] = padLen & 0xff;
+              if (padLen) crypto.getRandomValues(frame.subarray(2, 2 + padLen));
+              frame.set(ct, 2 + padLen);
+              server.send(frame);
+            }
           }
         } catch (e) {}
         try { server.close(1000, "done"); } catch (e) {}
@@ -157,7 +166,10 @@ export default {
             phase = 1;
             return;
           }
-          const plain = dec.xor(bytes);
+          if (bytes.length < 2) { closeAll(); return; }
+          const padLen = (bytes[0] << 8) | bytes[1];
+          if (2 + padLen > bytes.length) { closeAll(); return; }
+          const plain = dec.xor(bytes.subarray(2 + padLen));
           if (phase === 1) {
             const target = JSON.parse(new TextDecoder().decode(plain));
             const host = String(target.host || "").trim();

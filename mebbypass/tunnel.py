@@ -259,7 +259,9 @@ class WSConn:
 
 class CryptedWS:
     """WSConn sarmalayıcısı: giden/gelen ikili çerçeveleri ChaCha20 ile
-    şifreler/çözer (yön başına ayrı anahtar akışı)."""
+    şifreler/çözer (yön başına ayrı anahtar akışı). Her çerçevenin başına
+    0-255 baytlık rastgele dolgu eklenir; araya giren cihaz kesin boyutları
+    ve içerik türünü çıkaramasın diye çerçeve uzunlukları da örtülür."""
 
     def __init__(self, ws: WSConn, key: bytes, nonce: bytes):
         self.ws = ws
@@ -268,17 +270,109 @@ class CryptedWS:
         self._recv_lock = threading.Lock()
 
     def send_binary(self, data: bytes) -> None:
-        self.ws.send_binary(self._enc.xor(data))
+        ct = self._enc.xor(data)
+        pad = os.urandom(1 + (os.urandom(1)[0] % 255))
+        self.ws.send_binary(struct.pack(">H", len(pad)) + pad + ct)
 
     def recv(self) -> bytes:
         with self._recv_lock:
-            data = self.ws.recv()
-            if not data:
-                return b""
-            return self._dec.xor(data)
+            while True:
+                frame = self.ws.recv()
+                if not frame:
+                    return b""
+                if len(frame) < 2:
+                    continue
+                pad_len = struct.unpack(">H", frame[:2])[0]
+                if 2 + pad_len > len(frame):
+                    return b""
+                ct = frame[2 + pad_len:]
+                if ct:
+                    return self._dec.xor(ct)
+        # not: boş şifreli çerçeve dolgudan ibarettir, sonraki çerçeve beklenir
 
     def close(self) -> None:
         self.ws.close()
+
+
+def _send_frag(raw: socket.socket, data: bytes, chunk: int) -> None:
+    """TLS kayıt sınırlarına saygılı küçük parçalama (DPI kararsızlığı)."""
+    if chunk <= 0:
+        raw.sendall(data)
+        return
+    off = 0
+    n = len(data)
+    while off < n:
+        if n - off >= 5:
+            rec_len = 5 + int.from_bytes(data[off + 3:off + 5], "big")
+        else:
+            rec_len = n - off
+        rec_len = min(rec_len, n - off)
+        record = data[off:off + rec_len]
+        off += rec_len
+        for i in range(0, len(record), chunk):
+            raw.sendall(record[i:i + chunk])
+
+
+class _TLSSock:
+    """Dış TLS bağlantısı: ClientHello 8 baytlık parçalarla gönderilir
+    (derin paket analizini yanıltmak için). Soket benzeri arayüz sunar."""
+
+    def __init__(self, raw: socket.socket, host: str,
+                 timeout: float = CONNECT_TIMEOUT, chunk: int = 8):
+        self.raw = raw
+        self.chunk = chunk
+        self.inc = ssl.MemoryBIO()
+        self.out = ssl.MemoryBIO()
+        ctx = ssl.create_default_context()
+        self.obj = ctx.wrap_bio(self.inc, self.out, server_hostname=host)
+        raw.settimeout(timeout)
+        self._flush()
+        while True:
+            try:
+                self.obj.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                self._flush()
+                data = raw.recv(BUF_SIZE)
+                if not data:
+                    raise OSError("tünel TLS: el sıkışmada bağlantı kapandı")
+                self.inc.write(data)
+            except ssl.SSLWantWriteError:
+                self._flush()
+        self._flush()
+        self.chunk = 0  # el sıkışmadan sonra veri tek parça gider
+
+    def _flush(self) -> None:
+        while True:
+            data = self.out.read()
+            if not data:
+                break
+            _send_frag(self.raw, data, self.chunk)
+
+    def sendall(self, data: bytes) -> None:
+        self.obj.write(data)
+        self._flush()
+
+    def recv(self, size: int = BUF_SIZE) -> bytes:
+        while True:
+            try:
+                return self.obj.read(size)
+            except ssl.SSLWantReadError:
+                data = self.raw.recv(BUF_SIZE)
+                if not data:
+                    return b""
+                self.inc.write(data)
+            except (ssl.SSLZeroReturnError, ssl.SSLEOFError):
+                return b""
+
+    def settimeout(self, t) -> None:
+        self.raw.settimeout(t)
+
+    def close(self) -> None:
+        try:
+            self.raw.close()
+        except OSError:
+            pass
 
 
 def open_tunnel(target_host: str, target_port: int):
@@ -289,8 +383,7 @@ def open_tunnel(target_host: str, target_port: int):
         sock = raw
     else:
         try:
-            ctx = ssl.create_default_context()
-            sock = ctx.wrap_socket(raw, server_hostname=host)
+            sock = _TLSSock(raw, host, CONNECT_TIMEOUT)
         except (OSError, ssl.SSLError):
             try:
                 raw.close()

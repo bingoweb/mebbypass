@@ -299,6 +299,11 @@ gsettings yedeği: `~/.mebbypass/gsettings-yedek.json`
 - DoH sorguları tünel varsa önce tünelden şifreli gider; düz DNS
   sorguları ve DNS sızıntısı azaltılır.
 - Düz HTTP istekleri de (port 80) tünelden aktarılabilir.
+- Derin paket analizine (DPI) karşı: dış TLS el sıkışmasının ClientHello
+  kaydı 8 baytlık parçalarla gönderilir; WebSocket çerçevelerine 0-255
+  baytlık rastgele dolgu eklenir (çerçeve boyları ve içerik türü
+  çıkarılamasın diye). İçerik ChaCha20 şifreli olduğundan araya giren
+  cihaz yalnızca izinli `workers.dev` adresine giden opak trafiği görür.
 - Sürüm 0.4.0.
 
 **0.3.0 — uç tüneli (Cloudflare Worker)**
