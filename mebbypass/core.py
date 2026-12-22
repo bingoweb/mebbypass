@@ -231,6 +231,39 @@ class _TLSStream:
             pass
 
 
+def _doh_direct(ip: str, sni: str, req: bytes, chunk: int,
+                timeout: float) -> bytes:
+    """DoH isteğini doğrudan (tünelsiz) atar; ham HTTP yanıtını döndürür."""
+    ctx = ssl.create_default_context()
+    raw = socket.create_connection((ip, 443), timeout=timeout)
+    try:
+        # ClientHello parçalanarak gönderilir (DPI kararsızlığı).
+        s = _TLSStream(raw, ctx, sni, chunk, timeout)
+    except (OSError, ssl.SSLError):
+        # TLS el sıkışması başarısız: alttaki soketi de kapat.
+        try:
+            raw.close()
+        except OSError:
+            pass
+        raise
+    try:
+        s.sendall(req)
+        # HTTP/1.1 + Connection: close → gövde bitince bağlantı kapanır.
+        chunks = []
+        deadline = time.time() + timeout
+        while True:
+            if time.time() > deadline:
+                # Yavaş damlayan sunucu toplam süreyi uzatmasın.
+                raise OSError("DoH yanıtı zaman aşımına uğradı")
+            part = s.recv(BUF_SIZE)
+            if not part:
+                break
+            chunks.append(part)
+    finally:
+        s.close()
+    return b"".join(chunks)
+
+
 class DoH:
     """Standart kitaplıklı DNS-over-HTTPS çözücü.
 
@@ -306,34 +339,21 @@ class DoH:
             "Connection: close\r\n"
             "\r\n"
         ).encode("latin1")
-        ctx = ssl.create_default_context()
-        raw = socket.create_connection((ip, 443), timeout=timeout)
+        rawdata = b""
         try:
-            # ClientHello parçalanarak gönderilir (DPI kararsızlığı).
-            s = _TLSStream(raw, ctx, sni, chunk, timeout)
+            rawdata = _doh_direct(ip, sni, req, chunk, timeout)
         except (OSError, ssl.SSLError):
-            # TLS el sıkışması başarısız: alttaki soketi de kapat.
-            try:
-                raw.close()
-            except OSError:
-                pass
-            raise
-        try:
-            s.sendall(req)
-            # HTTP/1.1 + Connection: close → gövde bitince bağlantı kapanır.
-            chunks = []
-            deadline = time.time() + timeout
-            while True:
-                if time.time() > deadline:
-                    # Yavaş damlayan sunucu toplam süreyi uzatmasın.
-                    raise OSError("DoH yanıtı zaman aşımına uğradı")
-                part = s.recv(BUF_SIZE)
-                if not part:
-                    break
-                chunks.append(part)
-        finally:
-            s.close()
-        rawdata = b"".join(chunks)
+            rawdata = b""
+        first_line = rawdata.split(b"\r\n", 1)[0]
+        parts = first_line.split(b" ")
+        direct_ok = len(parts) > 1 and parts[1] == b"200"
+        if not direct_ok:
+            # Doğrudan DoH kesiliyorsa ya da MEB TLS incelemesi 503
+            # döndürüyorsa tünel yapılandırılmışsa işçi üzerinden dene.
+            if tunnel.available():
+                rawdata = tunnel.https_request(ip, sni, req, timeout)
+            elif not rawdata:
+                raise OSError("DoH bağlantısı kurulamadı")
         head, _, rest = rawdata.partition(b"\r\n\r\n")
         status = 0
         clen = 0

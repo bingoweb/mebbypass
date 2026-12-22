@@ -290,6 +290,10 @@ gsettings yedeği: `~/.mebbypass/gsettings-yedek.json`
   bağlı `TUNNEL_TOKEN` gizli anahtarıyla korunur.
 - Yapılandırma: `~/.mebbypass/tunnel.json` (`{"url": "wss://.../tunnel?k=..."}`)
   ya da `MEBBYPASS_TUNNEL_URL`. Dosya yoksa tünel kapalıdır.
+- DoH da tünelden geçebilir: doğrudan DoH ağ geçidi tarafından kesiliyor
+  ya da 503 dönüyorsa sorgu işçi üzerinden güvenli TLS ile tekrarlanır;
+  böylece okul DNS'inin yanlış/engel IP verdiği alan adları da doğru
+  çözülür.
 - Sürüm 0.3.0.
 
 **0.2.0 — alan adı önleme ve yerel sertifika otoritesi**

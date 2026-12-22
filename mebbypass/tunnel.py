@@ -209,6 +209,79 @@ def open_tunnel(target_host: str, target_port: int) -> WSConn:
     return WSConn(sock, rest)
 
 
+class TLSSocket:
+    """WSConn üzerinde TLS (MemoryBIO); DoH gibi iç istemciler için."""
+
+    def __init__(self, ws: WSConn, server_hostname: str, timeout: float = 10.0):
+        self.ws = ws
+        self.inc = ssl.MemoryBIO()
+        self.out = ssl.MemoryBIO()
+        ctx = ssl.create_default_context()
+        self.obj = ctx.wrap_bio(self.inc, self.out, server_hostname=server_hostname)
+        self.ws.sock.settimeout(timeout)
+        self._flush()
+        while True:
+            try:
+                self.obj.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                self._flush()
+                data = ws.recv()
+                if not data:
+                    raise OSError("tünel TLS: bağlantı kapandı")
+                self.inc.write(data)
+            except ssl.SSLWantWriteError:
+                self._flush()
+        self._flush()
+
+    def _flush(self) -> None:
+        while True:
+            data = self.out.read()
+            if not data:
+                break
+            self.ws.send_binary(data)
+
+    def sendall(self, data: bytes) -> None:
+        self.obj.write(data)
+        self._flush()
+
+    def recv(self, size: int = BUF_SIZE) -> bytes:
+        while True:
+            try:
+                return self.obj.read(size)
+            except ssl.SSLWantReadError:
+                data = self.ws.recv()
+                if not data:
+                    return b""
+                self.inc.write(data)
+            except (ssl.SSLZeroReturnError, ssl.SSLEOFError):
+                return b""
+
+    def close(self) -> None:
+        self.ws.close()
+
+
+def https_request(ip: str, sni: str, request: bytes,
+                  timeout: float = 10.0) -> bytes:
+    """İşçi tüneli üzerinden ip:443'e TLS ile istek atıp yanıtı döndürür
+    (Connection: close beklenir). DoH gibi iç çağrılar kullanır."""
+    ws = open_tunnel(ip, 443)
+    try:
+        tls = TLSSocket(ws, sni, timeout)
+        tls.sendall(request)
+        chunks = []
+        while True:
+            if len(chunks) > 0 and sum(len(c) for c in chunks) > 1 << 20:
+                break
+            part = tls.recv(BUF_SIZE)
+            if not part:
+                break
+            chunks.append(part)
+        return b"".join(chunks)
+    finally:
+        ws.close()
+
+
 def bridge(client, ws: WSConn) -> None:
     """Tarayıcı soketi ile tünel arasında çift yönlü ham aktarım."""
     def to_ws():
