@@ -2,7 +2,7 @@
 
 # 🛰️ mebbypass
 
-[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.3.0-blue)](#)
+[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.4.0-blue)](#)
 [![python](https://img.shields.io/badge/Python-3.9%2B-informational?logo=python&logoColor=white)](https://www.python.org)
 [![platform](https://img.shields.io/badge/platform-Pardus%20ETAP%2023%20%7C%20Debian%2012-green)](#)
 [![arayüz](https://img.shields.io/badge/aray%C3%BCz-GTK3-purple)](#)
@@ -45,7 +45,7 @@ fragmentation — with a GTK interface, self-diagnostics and an installable
 | 🎭 | **SNI kamufle** | Bağlantı gerçek IP'ye kurulur; TLS ClientHello'daki SNI, MEB'de izinli bir domain (WhatsApp/Google/MEB…) olarak gönderilir. CDN'ler uyumsuz SNI'yı kabul ettiği için **sertifika yüklemeye gerek yoktur** |
 | ✂️ | **ClientHello parçalama** | DPI'yı şaşırtmak için ilk TLS kaydı 8 baytlık segmentlere bölünür (istenirse kapatılır) |
 | 🪪 | **Alan adı önleme (fronting)** | Ağ geçidi TLS'yi çözüp `Host` başlığına göre engelliyorsa (MEB "Erişim Engeli" 503) engelli alan adı, incelemeden muaf bir SNI (ör. `api.whatsapp.net`) ve yerel sertifika otoritesiyle aktarılır |
-| 🛰️ | **Uç tüneli (isteğe bağlı)** | Ön yüz SNI'sı bulunamayan engelli siteler, izinli `workers.dev` ucundaki `mebbypass-edge` işçisine açılan WebSocket tünelinden geçirilir (TLS uçtan uca, sertifika değişmez) |
+| 🛰️ | **Şifreli uç tüneli (gizlilik kipi)** | Devre dışı bırakılmadıkça tüm HTTPS/HTTP trafiği, şifrelenmiş (ChaCha20) WebSocket tüneliyle izinli `workers.dev` ucundaki `mebbypass-edge` işçisinden geçer; ağ geçidi yalnızca opak bir bağlantı görür (TLS uçtan uca, sertifika değişmez) |
 
 Ayrıca: GTK3 **grafik arayüzü** (tepsi desteğiyle), **otomatik teşhis
 sistemi** (masaüstüne Markdown rapor yazar), **gsettings/Firefox
@@ -197,15 +197,22 @@ Teşhis, çalışan proxy'nin port dosyasına ve kilidine dokunmaz.
    `~/.mebbypass/ca/ca.crt` dosyasını tarayıcıya bir kez elle
    güvenilir kök olarak ekleyin. Kaldırma ve `--geri-al` bu kayıtları
    temizler.
-5. **Uç tüneli (isteğe bağlı)** — Engelli bir alan adı için ön yüz SNI'sı
-   da yoksa (Cloudflare, Akamai gibi uyumsuz SNI'yı reddeden CDN'ler)
-   ve `~/.mebbypass/tunnel.json` içinde bir tünel adresi varsa
-   (`{"url": "wss://mebbypass-edge.<alt>.workers.dev/tunnel?k=TOKEN"}`),
-   proxy izinli `workers.dev` ucundaki `mebbypass-edge` işçisine bir
-   WebSocket açar; işçi hedefin gerçek TCP bağlantısını kurar ve ham
-   baytları iki yöne aktarır (`cloudflare:sockets`). Tarayıcı TLS'i
-   uçtan uca hedef siteyle kurar; okul ağı yalnızca izinli alan adını
-   görür. İşçinin kaynağı `edge/` klasöründedir; deploy için orada
+5. **Şifreli uç tüneli (gizlilik kipi)** — Bazı okul ağları
+   `workers.dev` bağlantılarını da çözerek izler (MEB-CERT-DSL). Bu
+   yüzden tünel yükü, `TUNNEL_TOKEN` gizli anahtarından türetilen
+   (SHA-256 + ChaCha20, RFC 8439) bir akış şifresiyle şifrelenir:
+   hedef alan adı ve bağlantı içeriği araya giren cihaza görünmez.
+   Yapılandırma `~/.mebbypass/tunnel.json` dosyasındadır:
+   `{"url": "wss://mebbypass-edge.<alt>.workers.dev/tunnel", "token": "...", "all": true}`.
+   `all` varsayılan `true` (gizlilik kipi): tüm HTTPS ve HTTP trafiği,
+   DoH DNS sorguları dâhil, tünelden geçer; ağ geçidi yalnızca izinli
+   `workers.dev` adresine giden opak bir WebSocket görür. `all: false`
+   ise yalnızca engelli ve ön yüz SNI'sı bulunamayan alan adları tünele
+   düşer. Protokol: `wss://.../tunnel` → 12 bayt nonce → şifreli
+   `{"host","port"}` → iki yönde ChaCha20 ile şifreli ham TCP baytları;
+   işçi hedefin gerçek bağlantısını `cloudflare:sockets` ile kurar.
+   Tarayıcı TLS'i uçtan uca hedef siteyle kurar (sertifika değişmez).
+   İşçinin kaynağı `edge/` klasöründedir; deploy için orada
    `wrangler deploy` ve `wrangler secret put TUNNEL_TOKEN` çalıştırılır.
    Tünel yapılandırılmamışsa bu adım atlanır ve istek doğrudan yola düşer.
 
@@ -279,6 +286,20 @@ gsettings yedeği: `~/.mebbypass/gsettings-yedek.json`
   gibi görünür, şifreleme standart TLS'dir.
 
 ## 🗒️ Sürüm notları
+
+**0.4.0 — şifreli tünel ve gizlilik kipi (MEB paket takibine karşı)**
+
+- Tünel protokolü v2 (`mebbypass/tunnel.py`, `edge/src/index.js`):
+  hedef alan adı artık URL'de değil şifreli ilk çerçevede; tüm yük
+  paylaşılan anahtardan türetilen ChaCha20 (RFC 8439) akış şifresiyle
+  şifrelenir (yön başına ayrı nonce). `workers.dev` bağlantılarını
+  TLS çözerek izleyen ağ geçitleri host, SNI ya da içerik göremez.
+- Gizlilik kipi (`tunnel.json` içinde `"all": true`, varsayılan):
+  tüm HTTPS/HTTP trafiği tünelden geçer; kapatmak için `"all": false`.
+- DoH sorguları tünel varsa önce tünelden şifreli gider; düz DNS
+  sorguları ve DNS sızıntısı azaltılır.
+- Düz HTTP istekleri de (port 80) tünelden aktarılabilir.
+- Sürüm 0.4.0.
 
 **0.3.0 — uç tüneli (Cloudflare Worker)**
 

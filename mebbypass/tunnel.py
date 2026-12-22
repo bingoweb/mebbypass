@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""mebbypass tünel istemcisi: engelli siteleri izinli bir Cloudflare
-Worker ucu (``mebbypass-edge``) üzerinden WebSocket ile aktarır.
+"""mebbypass şifreli tünel istemcisi: engelli siteleri ve (gizlilik kipi
+açıksa) tüm HTTPS/HTTP trafiğini izinli bir Cloudflare Worker ucu
+(``mebbypass-edge``) üzerinden WebSocket ile aktarır.
 
-Ağ geçidi TLS'yi Host başlığına göre engelliyor ve hedef için alan adı
-önleme (fronting) mümkün değilse (Cloudflare, Akamai gibi uyumsuz SNI
-reddeden CDN'ler) trafik ``wss://<işçi>.workers.dev/tunnel`` adresine
-açılan bir WebSocket üzerinden hedefin gerçek TCP bağlantısına aktarılır.
-Okul ağı yalnızca izinli ``workers.dev`` alan adını görür; TLS uçtan uca
-tarayıcı ile site arasında kalır, sertifika değişmez.
+Okul ağı geçidi TLS'yi kendisi sonlandırıp (MEB-CERT-DSL) HTTP Host
+başlığına bakıyor; ``workers.dev`` bağlantıları da araya girilerek
+çözülüyor. Bu yüzden tünel yükü paylaşılan anahtardan türetilen
+ChaCha20 akış şifresiyle şifrelenir: hedef alan adı ve bağlantı içeriği
+araya giren cihaza görünmez, yalnızca ``workers.dev`` adresine giden
+opak bir WebSocket görülür. TLS uçtan uca tarayıcı ile site arasında
+kalır (sertifika değişmez).
 
-Yapılandırma: ``~/.mebbypass/tunnel.json`` -> ``{"url": "wss://.../tunnel?k=TOKEN"}``
-ya da ``MEBBYPASS_TUNNEL_URL`` ortam değişkeni. Dosya yoksa tünel kapalıdır.
-Yalnızca Python standart kitaplığı kullanılır.
+Yapılandırma: ``~/.mebbypass/tunnel.json`` ->
+``{"url": "wss://.../tunnel", "token": "...", "all": true}``
+(eski biçim ``"url": "wss://.../tunnel?k=TOKEN"`` de okunur).
+``all`` varsayılan ``true``: tüm trafik tünelden geçer; ``false`` ise
+yalnızca engelli ve ön yüz SNI'sı bulunamayan alan adları geçer.
+Dosya yoksa tünel kapalıdır. Yalnızca Python standart kitaplığı kullanılır.
 """
 
 import base64
+import hashlib
 import json
 import os
 import socket
@@ -29,6 +35,7 @@ CONF_FILE = os.path.join(STATE_DIR, "tunnel.json")
 ENV_URL = "MEBBYPASS_TUNNEL_URL"
 BUF_SIZE = 65536
 CONNECT_TIMEOUT = 10.0
+_MASK = 0xFFFFFFFF
 
 
 def _log(msg: str) -> None:
@@ -39,38 +46,129 @@ def _log(msg: str) -> None:
         pass
 
 
-def _tunnel_url():
-    url = os.environ.get(ENV_URL)
-    if not url and os.path.exists(CONF_FILE):
-        try:
-            with open(CONF_FILE, encoding="utf-8") as f:
-                url = (json.load(f) or {}).get("url")
-        except (OSError, ValueError):
-            url = None
-    return url or None
-
-
-def available() -> bool:
-    """Tünel yapılandırılmış mı?"""
-    url = _tunnel_url()
-    if not url:
-        return False
-    u = urllib.parse.urlsplit(url)
-    return u.scheme in ("ws", "wss", "http", "https") and bool(u.hostname)
+def _load_conf() -> dict:
+    env = os.environ.get(ENV_URL)
+    if env:
+        return {"url": env}
+    if not os.path.exists(CONF_FILE):
+        return {}
+    try:
+        with open(CONF_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def _parse_conf():
-    url = _tunnel_url()
+    """(host, port, path, secure, token, all_flag) döndürür."""
+    cfg = _load_conf()
+    url = cfg.get("url") or ""
     if not url:
         raise OSError("tünel yapılandırılmamış")
     u = urllib.parse.urlsplit(url)
     if u.scheme not in ("ws", "wss", "http", "https") or not u.hostname:
         raise OSError("tünel adresi geçersiz")
     secure = u.scheme in ("wss", "https")
-    default_port = 443 if secure else 80
-    return (u.hostname, u.port or default_port, u.path or "/tunnel",
-            u.query, secure)
+    port = u.port or (443 if secure else 80)
+    q = urllib.parse.parse_qs(u.query)
+    token = cfg.get("token") or (q.get("k") or [""])[0]
+    all_flag = cfg.get("all", True)
+    return u.hostname, port, (u.path or "/tunnel"), secure, token, bool(all_flag)
 
+
+def available() -> bool:
+    """Tünel yapılandırılmış mı?"""
+    try:
+        _parse_conf()
+        return True
+    except OSError:
+        return False
+
+
+def all_enabled() -> bool:
+    """Gizlilik kipi: tüm trafik tünelden mi geçsin?"""
+    try:
+        return _parse_conf()[5]
+    except OSError:
+        return False
+
+
+# --------------------------------------------------------- ChaCha20 (RFC 8439)
+
+def _rotl(v: int, n: int) -> int:
+    return ((v << n) & _MASK) | (v >> (32 - n))
+
+
+def _chacha_block(key: bytes, counter: int, nonce: bytes) -> bytes:
+    constants = (0x61707865, 0x3320646E, 0x79622D32, 0x6B206574)
+    state = (list(constants) + list(struct.unpack("<8I", key))
+             + [counter & _MASK] + list(struct.unpack("<3I", nonce)))
+    x = list(state)
+
+    def qr(a, b, c, d):
+        x[a] = (x[a] + x[b]) & _MASK
+        x[d] = _rotl(x[d] ^ x[a], 16)
+        x[c] = (x[c] + x[d]) & _MASK
+        x[b] = _rotl(x[b] ^ x[c], 12)
+        x[a] = (x[a] + x[b]) & _MASK
+        x[d] = _rotl(x[d] ^ x[a], 8)
+        x[c] = (x[c] + x[d]) & _MASK
+        x[b] = _rotl(x[b] ^ x[c], 7)
+
+    for _ in range(10):
+        qr(0, 4, 8, 12)
+        qr(1, 5, 9, 13)
+        qr(2, 6, 10, 14)
+        qr(3, 7, 11, 15)
+        qr(0, 5, 10, 15)
+        qr(1, 6, 11, 12)
+        qr(2, 7, 8, 13)
+        qr(3, 4, 9, 14)
+    words = [(x[i] + state[i]) & _MASK for i in range(16)]
+    return struct.pack("<16I", *words)
+
+
+def tunnel_key(token: str) -> bytes:
+    return hashlib.sha256(b"mebbypass-tunnel-v2:" + token.encode("utf-8")).digest()
+
+
+def direction_nonce(nonce: bytes, server_to_client: bool) -> bytes:
+    if server_to_client:
+        return nonce[:11] + bytes([nonce[11] ^ 0xFF])
+    return nonce
+
+
+class ChaCha20Stream:
+    """Kesintisiz ChaCha20 akışı: art arda gelen parçaları tek sayaçla şifreler."""
+
+    def __init__(self, key: bytes, nonce: bytes):
+        self.key = key
+        self.nonce = nonce
+        self.counter = 0
+        self.buf = b""
+
+    def xor(self, data: bytes) -> bytes:
+        if not data:
+            return b""
+        out = bytearray()
+        pos = 0
+        n = len(data)
+        while pos < n:
+            if not self.buf:
+                self.buf = _chacha_block(self.key, self.counter, self.nonce)
+                self.counter = (self.counter + 1) & _MASK
+            take = min(len(self.buf), n - pos)
+            chunk = data[pos:pos + take]
+            ks = self.buf[:take]
+            self.buf = self.buf[take:]
+            out += (int.from_bytes(chunk, "big")
+                    ^ int.from_bytes(ks, "big")).to_bytes(take, "big")
+            pos += take
+        return bytes(out)
+
+
+# ------------------------------------------------------------------ WebSocket
 
 class WSConn:
     """Minimal RFC 6455 istemcisi (ikili çerçeve, maskeleyerek gönderim)."""
@@ -159,12 +257,33 @@ class WSConn:
             pass
 
 
-def open_tunnel(target_host: str, target_port: int) -> WSConn:
-    """Hedef için işçi üzerinden WebSocket bağlantısı açar."""
-    host, port, path, base_query, secure = _parse_conf()
-    query = (base_query + "&" if base_query else "")
-    query += ("host=%s&port=%d" % (urllib.parse.quote(target_host, safe=""),
-                                   int(target_port)))
+class CryptedWS:
+    """WSConn sarmalayıcısı: giden/gelen ikili çerçeveleri ChaCha20 ile
+    şifreler/çözer (yön başına ayrı anahtar akışı)."""
+
+    def __init__(self, ws: WSConn, key: bytes, nonce: bytes):
+        self.ws = ws
+        self._enc = ChaCha20Stream(key, direction_nonce(nonce, False))
+        self._dec = ChaCha20Stream(key, direction_nonce(nonce, True))
+        self._recv_lock = threading.Lock()
+
+    def send_binary(self, data: bytes) -> None:
+        self.ws.send_binary(self._enc.xor(data))
+
+    def recv(self) -> bytes:
+        with self._recv_lock:
+            data = self.ws.recv()
+            if not data:
+                return b""
+            return self._dec.xor(data)
+
+    def close(self) -> None:
+        self.ws.close()
+
+
+def open_tunnel(target_host: str, target_port: int):
+    """Hedef için işçi üzerinden şifreli tünel açar; CryptedWS döndürür."""
+    host, port, path, secure, token, _all = _parse_conf()
     raw = socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
     if not secure:
         sock = raw
@@ -180,14 +299,14 @@ def open_tunnel(target_host: str, target_port: int) -> WSConn:
             raise
     sock.settimeout(CONNECT_TIMEOUT)
     key = base64.b64encode(os.urandom(16)).decode("ascii")
-    req = ("GET %s?%s HTTP/1.1\r\n"
+    req = ("GET %s HTTP/1.1\r\n"
            "Host: %s\r\n"
            "Upgrade: websocket\r\n"
            "Connection: Upgrade\r\n"
            "Sec-WebSocket-Key: %s\r\n"
            "Sec-WebSocket-Version: 13\r\n"
-           "User-Agent: mebbypass\r\n\r\n"
-           % (path, query, host, key)).encode("ascii")
+           "User-Agent: Mozilla/5.0\r\n\r\n"
+           % (path, host, key)).encode("ascii")
     sock.sendall(req)
     buf = bytearray()
     while b"\r\n\r\n" not in buf:
@@ -206,19 +325,26 @@ def open_tunnel(target_host: str, target_port: int) -> WSConn:
         sock.close()
         raise OSError("tünel reddedildi: %s" % status_line.decode("latin1", "replace"))
     sock.settimeout(None)
-    return WSConn(sock, rest)
+    ws = WSConn(sock, rest)
+    nonce = os.urandom(12)
+    ws.send_binary(nonce)                      # düz nonce (hedef gizli kalır)
+    cws = CryptedWS(ws, tunnel_key(token), nonce)
+    cws.send_binary(json.dumps(
+        {"host": target_host, "port": int(target_port)}).encode("utf-8"))
+    return cws
 
 
 class TLSSocket:
-    """WSConn üzerinde TLS (MemoryBIO); DoH gibi iç istemciler için."""
+    """CryptedWS üzerinde TLS (MemoryBIO); DoH gibi iç istemciler için."""
 
-    def __init__(self, ws: WSConn, server_hostname: str, timeout: float = 10.0):
+    def __init__(self, ws: CryptedWS, server_hostname: str,
+                 timeout: float = 10.0):
         self.ws = ws
         self.inc = ssl.MemoryBIO()
         self.out = ssl.MemoryBIO()
         ctx = ssl.create_default_context()
         self.obj = ctx.wrap_bio(self.inc, self.out, server_hostname=server_hostname)
-        self.ws.sock.settimeout(timeout)
+        self.ws.ws.sock.settimeout(timeout)
         self._flush()
         while True:
             try:
@@ -263,27 +389,35 @@ class TLSSocket:
 
 def https_request(ip: str, sni: str, request: bytes,
                   timeout: float = 10.0) -> bytes:
-    """İşçi tüneli üzerinden ip:443'e TLS ile istek atıp yanıtı döndürür
+    """Tünel üzerinden ip:443'e TLS ile istek atıp yanıtı döndürür
     (Connection: close beklenir). DoH gibi iç çağrılar kullanır."""
     ws = open_tunnel(ip, 443)
     try:
         tls = TLSSocket(ws, sni, timeout)
         tls.sendall(request)
         chunks = []
+        total = 0
         while True:
-            if len(chunks) > 0 and sum(len(c) for c in chunks) > 1 << 20:
-                break
             part = tls.recv(BUF_SIZE)
             if not part:
                 break
             chunks.append(part)
+            total += len(part)
+            if total > 1 << 20:
+                break
         return b"".join(chunks)
     finally:
         ws.close()
 
 
-def bridge(client, ws: WSConn) -> None:
+def bridge(client, ws: CryptedWS, initial: bytes = b"") -> None:
     """Tarayıcı soketi ile tünel arasında çift yönlü ham aktarım."""
+    if initial:
+        try:
+            ws.send_binary(initial)
+        except OSError:
+            return
+
     def to_ws():
         try:
             while True:

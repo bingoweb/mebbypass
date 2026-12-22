@@ -339,18 +339,24 @@ class DoH:
             "Connection: close\r\n"
             "\r\n"
         ).encode("latin1")
+        def _ok(d):
+            p = d.split(b"\r\n", 1)[0].split(b" ")
+            return len(p) > 1 and p[1] == b"200"
+
         rawdata = b""
-        try:
-            rawdata = _doh_direct(ip, sni, req, chunk, timeout)
-        except (OSError, ssl.SSLError):
-            rawdata = b""
-        first_line = rawdata.split(b"\r\n", 1)[0]
-        parts = first_line.split(b" ")
-        direct_ok = len(parts) > 1 and parts[1] == b"200"
-        if not direct_ok:
-            # Doğrudan DoH kesiliyorsa ya da MEB TLS incelemesi 503
-            # döndürüyorsa tünel yapılandırılmışsa işçi üzerinden dene.
-            if tunnel.available():
+        if tunnel.available():
+            # Gizlilik: DoH sorgusu tünelden şifreli gitsin (ağ geçidi
+            # dns.google bağlantısını da çözüyor).
+            try:
+                rawdata = tunnel.https_request(ip, sni, req, timeout)
+            except (OSError, ssl.SSLError):
+                rawdata = b""
+        if not _ok(rawdata):
+            try:
+                rawdata = _doh_direct(ip, sni, req, chunk, timeout)
+            except (OSError, ssl.SSLError):
+                rawdata = b""
+            if not _ok(rawdata) and tunnel.available():
                 rawdata = tunnel.https_request(ip, sni, req, timeout)
             elif not rawdata:
                 raise OSError("DoH bağlantısı kurulamadı")
@@ -725,6 +731,32 @@ def _send_fragmented(sock: socket.socket, data: bytes, chunk: int) -> None:
             sock.sendall(record[i:i + chunk])
 
 
+def _tunnel_connect(client: socket.socket, host: str, port: int) -> bool:
+    """CONNECT isteğini şifreli tünelden aktarır; aktarıldıysa True döner
+    (istemci soketi kapatılmıştır). Tünel açılamazsa False döner ve
+    çağıran normal yola devam eder."""
+    if not tunnel.available():
+        return False
+    try:
+        ws = tunnel.open_tunnel(host, port)
+    except (OSError, ssl.SSLError) as e:
+        log(f"tünel açılamadı ({host}:{port}): {e}")
+        return False
+    try:
+        log(f"tünel: {host}:{port} işçi üzerinden aktarılıyor")
+        client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        tunnel.bridge(client, ws)
+    except OSError:
+        pass
+    finally:
+        ws.close()
+        try:
+            client.close()
+        except OSError:
+            pass
+    return True
+
+
 def handle_connect(client: socket.socket, target: str, chunk: int) -> None:
     """HTTPS CONNECT tüneli: DoH çözümleme + SNI kamuflesi + parçalama."""
     host, _, port_s = target.rpartition(":")
@@ -748,6 +780,13 @@ def handle_connect(client: socket.socket, target: str, chunk: int) -> None:
         client.close()
         return
 
+    # Gizlilik kipi (tunnel.json "all": true): tüm HTTPS trafiği şifreli
+    # tünelden geçer; ağ geçidi yalnızca workers.dev bağlantısını görür.
+    if (port == 443 and tunnel.available() and tunnel.all_enabled()
+            and not host.endswith(".workers.dev")):
+        if _tunnel_connect(client, host, port):
+            return
+
     # MEB ağı TLS'yi sonlandırıp Host başlığına bakarak engelliyorsa
     # (engel sayfası 503 "MEB Erişim Engeli") hedef için alan adı
     # önleme + yerel sertifikayla HTTP aktarımı kullanılır.
@@ -768,25 +807,8 @@ def handle_connect(client: socket.socket, target: str, chunk: int) -> None:
         # Ön yüz SNI'sı bulunamadıysa ve tünel yapılandırılmışsa trafiği
         # izinli workers.dev ucundaki işçi üzerinden aktar (TLS uçtan uca
         # kalır; Cloudflare, Akamai gibi CDN'lerdeki engelli siteler açılır).
-        if karar.get("blocked") and tunnel.available():
-            try:
-                ws = tunnel.open_tunnel(host, port)
-            except (OSError, ssl.SSLError) as e:
-                log(f"tünel açılamadı ({host}): {e}")
-            else:
-                try:
-                    log(f"tünel: {host}:{port} işçi üzerinden aktarılıyor")
-                    client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    tunnel.bridge(client, ws)
-                except OSError:
-                    pass
-                finally:
-                    ws.close()
-                    try:
-                        client.close()
-                    except OSError:
-                        pass
-                return
+        if karar.get("blocked") and _tunnel_connect(client, host, port):
+            return
 
     upstream, ip = None, None
     for cand in ips:
@@ -896,6 +918,27 @@ def handle_plain_http(client: socket.socket, first: bytes, chunk: int) -> None:
         path += "?" + parsed.query
     lines[0] = f"{method} {path} {version}".encode("latin1")
     rewritten = b"\r\n".join(lines)
+
+    # Gizlilik kipi: düz HTTP de şifreli tünelden geçsin.
+    if (tunnel.available() and tunnel.all_enabled()
+            and not host.endswith(".workers.dev")):
+        try:
+            ws = tunnel.open_tunnel(host, 80)
+        except (OSError, ssl.SSLError) as e:
+            log(f"tünel açılamadı ({host}:80): {e}")
+        else:
+            try:
+                log(f"tünel: {host}:80 işçi üzerinden aktarılıyor")
+                tunnel.bridge(client, ws, rewritten)
+            except OSError:
+                pass
+            finally:
+                ws.close()
+                try:
+                    client.close()
+                except OSError:
+                    pass
+            return
 
     upstream, ip = None, None
     for addr in DNS.resolve(host):

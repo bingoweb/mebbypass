@@ -1,18 +1,96 @@
-// mebbypass-edge: engelli siteler için WebSocket tünel işçisi.
-// İzinli workers.dev alan adından açılan bir WebSocket bağlantısını
-// hedefin gerçek TCP bağlantısına çevirir. Böylece okul ağı geçidi
-// yalnızca izinli alan adını görür; hedef sitenin TLS'si uçtan uca
-// tarayıcı ile site arasında kalır (sertifika uyarısı çıkmaz).
+// mebbypass-edge: şifreli WebSocket tünel işçisi.
 //
-// Kullanım: wss://<işçi>.workers.dev/tunnel?k=<TUNNEL_TOKEN>&host=<hedef>&port=443
+// Okul ağı geçidi workers.dev bağlantılarını da TLS çözerek inceleyebiliyor;
+// bu yüzden hedef adres ve aktarılan baytlar paylaşılan anahtardan (TUNNEL_TOKEN)
+// türetilen ChaCha20 akış şifresiyle şifrelenir. Araya giren cihaz yalnızca
+// /tunnel adresine giden opak bir WebSocket görür.
+//
+// Protokol (tüm çerçeveler ikili):
+//   1) istemci -> işçi: 12 bayt rastgele nonce (şifresiz)
+//   2) istemci -> işçi: ChaCha20(key, nonce) ile şifreli JSON {"host","port"}
+//   3) iki yön: ChaCha20 akışı ile şifreli ham TCP baytları
+//      (işçi -> istemci yönünde nonce'un son baytı 0xFF ile XOR'lanır)
+// Anahtar = SHA-256("mebbypass-tunnel-v2:" + TUNNEL_TOKEN)
 
 import { connect } from "cloudflare:sockets";
+
+const MASK = 0xffffffff;
 
 function text(body, status = 200) {
   return new Response(body, {
     status,
     headers: { "content-type": "text/plain; charset=utf-8" },
   });
+}
+
+function rotl(v, n) {
+  return ((v << n) | (v >>> (32 - n))) >>> 0;
+}
+
+function chachaBlock(keyWords, counter, nonceWords) {
+  const s = new Uint32Array(16);
+  s[0] = 0x61707865; s[1] = 0x3320646e; s[2] = 0x79622d32; s[3] = 0x6b206574;
+  for (let i = 0; i < 8; i++) s[4 + i] = keyWords[i];
+  s[12] = counter >>> 0;
+  s[13] = nonceWords[0]; s[14] = nonceWords[1]; s[15] = nonceWords[2];
+  const x = new Uint32Array(s);
+  const qr = (a, b, c, d) => {
+    x[a] = (x[a] + x[b]) >>> 0; x[d] = rotl(x[d] ^ x[a], 16);
+    x[c] = (x[c] + x[d]) >>> 0; x[b] = rotl(x[b] ^ x[c], 12);
+    x[a] = (x[a] + x[b]) >>> 0; x[d] = rotl(x[d] ^ x[a], 8);
+    x[c] = (x[c] + x[d]) >>> 0; x[b] = rotl(x[b] ^ x[c], 7);
+  };
+  for (let i = 0; i < 10; i++) {
+    qr(0, 4, 8, 12); qr(1, 5, 9, 13); qr(2, 6, 10, 14); qr(3, 7, 11, 15);
+    qr(0, 5, 10, 15); qr(1, 6, 11, 12); qr(2, 7, 8, 13); qr(3, 4, 9, 14);
+  }
+  const out = new Uint8Array(64);
+  const view = new DataView(out.buffer);
+  for (let i = 0; i < 16; i++) {
+    view.setUint32(i * 4, (x[i] + s[i]) >>> 0, true);
+  }
+  return out;
+}
+
+class Stream {
+  constructor(keyBytes, nonceBytes) {
+    const kv = new DataView(keyBytes.buffer, keyBytes.byteOffset, 32);
+    const nv = new DataView(nonceBytes.buffer, nonceBytes.byteOffset, 12);
+    this.key = new Uint32Array(8);
+    for (let i = 0; i < 8; i++) this.key[i] = kv.getUint32(i * 4, true);
+    this.nonce = [nv.getUint32(0, true), nv.getUint32(4, true), nv.getUint32(8, true)];
+    this.counter = 0;
+    this.buf = new Uint8Array(0);
+  }
+  xor(data) {
+    const out = new Uint8Array(data.length);
+    let pos = 0;
+    while (pos < data.length) {
+      if (this.buf.length === 0) {
+        this.buf = chachaBlock(this.key, this.counter++, this.nonce);
+      }
+      const take = Math.min(this.buf.length, data.length - pos);
+      for (let i = 0; i < take; i++) out[pos + i] = data[pos + i] ^ this.buf[i];
+      this.buf = this.buf.subarray(take);
+      pos += take;
+    }
+    return out;
+  }
+}
+
+async function deriveKey(token) {
+  const enc = new TextEncoder().encode("mebbypass-tunnel-v2:" + token);
+  const digest = await crypto.subtle.digest("SHA-256", enc);
+  return new Uint8Array(digest);
+}
+
+async function toBytes(data) {
+  if (typeof data === "string") return new TextEncoder().encode(data);
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  return new Uint8Array(await data.arrayBuffer());
 }
 
 export default {
@@ -24,25 +102,23 @@ export default {
     if (url.pathname !== "/tunnel") {
       return text("not found\n", 404);
     }
-    if (env.TUNNEL_TOKEN && url.searchParams.get("k") !== env.TUNNEL_TOKEN) {
-      return text("forbidden\n", 403);
-    }
     if ((request.headers.get("Upgrade") || "").toLowerCase() !== "websocket") {
       return text("websocket required\n", 426);
-    }
-    const host = (url.searchParams.get("host") || "").trim();
-    const port = parseInt(url.searchParams.get("port") || "443", 10);
-    if (!host || !/^[A-Za-z0-9._:-]+$/.test(host) || !(port >= 1 && port <= 65535)) {
-      return text("bad target\n", 400);
     }
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
     server.accept();
 
+    const keyBytes = await deriveKey(env.TUNNEL_TOKEN || "");
+    let phase = 0;              // 0: nonce, 1: hedef, 2: aktarım
+    let dec = null;
+    let enc = null;
     let socket = null;
     let writer = null;
     let closed = false;
+    let chain = Promise.resolve();
+
     const closeAll = () => {
       if (closed) return;
       closed = true;
@@ -51,49 +127,60 @@ export default {
       try { server.close(); } catch (e) {}
     };
 
-    try {
-      socket = connect({ hostname: host, port });
-      writer = socket.writable.getWriter();
-    } catch (e) {
-      try { server.close(1011, "connect failed"); } catch (e2) {}
-      return new Response(null, { status: 101, webSocket: client });
-    }
-
-    server.addEventListener("message", async (event) => {
-      if (closed) return;
-      const data = event.data;
-      try {
-        let bytes;
-        if (typeof data === "string") {
-          bytes = new TextEncoder().encode(data);
-        } else if (data instanceof ArrayBuffer) {
-          bytes = new Uint8Array(data);
-        } else if (ArrayBuffer.isView(data)) {
-          bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-        } else {
-          // Blob ya da benzeri
-          bytes = new Uint8Array(await data.arrayBuffer());
-        }
-        await writer.write(bytes);
-      } catch (e) {
+    const startPump = () => {
+      (async () => {
+        const reader = socket.readable.getReader();
+        try {
+          while (!closed) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength) server.send(enc.xor(value));
+          }
+        } catch (e) {}
+        try { server.close(1000, "done"); } catch (e) {}
         closeAll();
-      }
+      })();
+    };
+
+    server.addEventListener("message", (event) => {
+      // Mesajlar sırayla işlenir (şifre akışı sıralı olmalı).
+      chain = chain.then(async () => {
+        if (closed && phase !== 0) return;
+        try {
+          const bytes = await toBytes(event.data);
+          if (phase === 0) {
+            if (bytes.length !== 12) { closeAll(); return; }
+            const snonce = new Uint8Array(bytes);
+            snonce[11] ^= 0xff;
+            dec = new Stream(keyBytes, bytes);
+            enc = new Stream(keyBytes, snonce);
+            phase = 1;
+            return;
+          }
+          const plain = dec.xor(bytes);
+          if (phase === 1) {
+            const target = JSON.parse(new TextDecoder().decode(plain));
+            const host = String(target.host || "").trim();
+            const port = parseInt(target.port, 10);
+            if (!host || !/^[A-Za-z0-9._:-]+$/.test(host) ||
+                !(port >= 1 && port <= 65535)) {
+              closeAll();
+              return;
+            }
+            socket = connect({ hostname: host, port });
+            writer = socket.writable.getWriter();
+            phase = 2;
+            startPump();
+            return;
+          }
+          if (phase === 2 && plain.length) await writer.write(plain);
+        } catch (e) {
+          closeAll();
+        }
+      });
     });
     server.addEventListener("close", closeAll);
     server.addEventListener("error", closeAll);
-
-    (async () => {
-      const reader = socket.readable.getReader();
-      try {
-        while (!closed) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          if (value && value.byteLength) server.send(value);
-        }
-      } catch (e) {}
-      try { server.close(1000, "done"); } catch (e) {}
-      closeAll();
-    })();
 
     return new Response(null, { status: 101, webSocket: client });
   },
