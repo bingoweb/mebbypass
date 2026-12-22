@@ -298,7 +298,7 @@ gsettings yedeği: `~/.mebbypass/gsettings-yedek.json`
   tüm HTTPS/HTTP trafiği tünelden geçer; kapatmak için `"all": false`.
 - DoH sorguları tünel varsa önce tünelden şifreli gider; düz DNS
   sorguları ve DNS sızıntısı azaltılır.
-- Düz HTTP istekleri de (port 80) tünelden aktarılabilir.
+- Gizlilik kipinde düz HTTP istekleri HTTPS.e 301/308 ile yönlendirilir; metin trafik ağda görünmez.
 - Derin paket analizine (DPI) karşı: dış TLS el sıkışmasının ClientHello
   kaydı 8 baytlık parçalarla gönderilir; WebSocket çerçevelerine 0-255
   baytlık rastgele dolgu eklenir (çerçeve boyları ve içerik türü

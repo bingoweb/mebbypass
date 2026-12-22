@@ -919,26 +919,22 @@ def handle_plain_http(client: socket.socket, first: bytes, chunk: int) -> None:
     lines[0] = f"{method} {path} {version}".encode("latin1")
     rewritten = b"\r\n".join(lines)
 
-    # Gizlilik kipi: düz HTTP de şifreli tünelden geçsin.
+    # Gizlilik kipi: düz HTTP metin olarak ağda görünmesin; isteği HTTPS'e
+    # yönlendir (tarayıcı HTTPS'i tünelden geçirir, MEB içerik/Host görmez).
     if (tunnel.available() and tunnel.all_enabled()
             and not host.endswith(".workers.dev")):
-        try:
-            ws = tunnel.open_tunnel(host, 80)
-        except (OSError, ssl.SSLError) as e:
-            log(f"tünel açılamadı ({host}:80): {e}")
+        if method in (b"GET", b"HEAD"):
+            code = "301 Moved Permanently"
         else:
-            try:
-                log(f"tünel: {host}:80 işçi üzerinden aktarılıyor")
-                tunnel.bridge(client, ws, rewritten)
-            except OSError:
-                pass
-            finally:
-                ws.close()
-                try:
-                    client.close()
-                except OSError:
-                    pass
-            return
+            code = "308 Permanent Redirect"
+        loc = "https://%s%s" % (host, path)
+        client.sendall(
+            ("HTTP/1.1 %s\r\nLocation: %s\r\nContent-Length: 0\r\n"
+             "Connection: close\r\n\r\n" % (code, loc)).encode("latin1"))
+        log(f"HTTP {method.decode('latin1')} {host}{path} -> HTTPS'e "
+            "yönlendirildi (gizlilik kipi)")
+        client.close()
+        return
 
     upstream, ip = None, None
     for addr in DNS.resolve(host):
