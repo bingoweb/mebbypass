@@ -2,7 +2,7 @@
 
 # 🛰️ mebbypass
 
-[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.1.1-blue)](#)
+[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.2.0-blue)](#)
 [![python](https://img.shields.io/badge/Python-3.9%2B-informational?logo=python&logoColor=white)](https://www.python.org)
 [![platform](https://img.shields.io/badge/platform-Pardus%20ETAP%2023%20%7C%20Debian%2012-green)](#)
 [![arayüz](https://img.shields.io/badge/aray%C3%BCz-GTK3-purple)](#)
@@ -44,6 +44,7 @@ fragmentation — with a GTK interface, self-diagnostics and an installable
 | 🧭 | **DoH DNS** | Ad çözümleme okulun (filtreli) DNS'ine sorulmadan Google/Cloudflare DoH ile yapılır |
 | 🎭 | **SNI kamufle** | Bağlantı gerçek IP'ye kurulur; TLS ClientHello'daki SNI, MEB'de izinli bir domain (WhatsApp/Google/MEB…) olarak gönderilir. CDN'ler uyumsuz SNI'yı kabul ettiği için **sertifika yüklemeye gerek yoktur** |
 | ✂️ | **ClientHello parçalama** | DPI'yı şaşırtmak için ilk TLS kaydı 8 baytlık segmentlere bölünür (istenirse kapatılır) |
+| 🪪 | **Alan adı önleme (fronting)** | Ağ geçidi TLS'yi çözüp `Host` başlığına göre engelliyorsa (MEB "Erişim Engeli" 503) engelli alan adı, incelemeden muaf bir SNI (ör. `api.whatsapp.net`) ve yerel sertifika otoritesiyle aktarılır |
 
 Ayrıca: GTK3 **grafik arayüzü** (tepsi desteğiyle), **otomatik teşhis
 sistemi** (masaüstüne Markdown rapor yazar), **gsettings/Firefox
@@ -175,6 +176,26 @@ Teşhis, çalışan proxy'nin port dosyasına ve kilidine dokunmaz.
 3. **ClientHello parçalama** — DPI cihazlarını şaşırtmak için ilk TLS
    kaydı küçük segmentlere bölünür (varsayılan 8 bayt; `--chunk 0`
    ile kapatılır). Düz HTTP trafiği parçalanmaz.
+4. **Alan adı önleme (fronting)** — Bazı okul ağlarında (MEB ETAP)
+   bağlantı SNI'da kesilmez; ağ geçidi TLS'yi kendisi sonlandırır
+   (MEB kök sertifikaları) ve HTTP `Host` başlığına bakarak engel
+   sayfası döndürür. Bu durumda SNI kamufle ve parçalama işe yaramaz.
+   mebbypass hedefi önce doğrudan dener; engel sayfası ("MEB Erişim
+   Engeli", 503) görürse ağ geçidinin incelemeden muaf tuttuğu bir
+   SNI'yı (`api.whatsapp.net`, `whatsapp.com`, `wa.me`) hedefin gerçek
+   IP'siyle sınar. Çalışan SNI bulunursa tarayıcıya
+   `~/.mebbypass/ca` altındaki **yerel sertifika otoritesiyle** imzalı
+   hedef sertifikası sunulur, TLS tarayıcıyla sonlandırılır ve
+   HTTP/1.1 istekleri (keep-alive, chunked, WebSocket yükseltmesi dâhil)
+   ön yüz SNI'sıyla kurulan gerçek TLS bağlantısına aktarılır.
+   Böylece tarayıcıda sertifika uyarısı çıkmaz; örneğin Instagram,
+   Facebook ve Threads gibi Meta alan adları açılır. Yerel CA'yı
+   güvenilen köklere eklemek kök ister: kök olarak çalıştırıldığında
+   (`sudo mebbypass --sistem`) sistem deposuna, Firefox politikasına
+   ve `certutil` varsa Chrome NSS deposuna kendisi ekler; değilse
+   `~/.mebbypass/ca/ca.crt` dosyasını tarayıcıya bir kez elle
+   güvenilir kök olarak ekleyin. Kaldırma ve `--geri-al` bu kayıtları
+   temizler.
 
 ## 🔧 Firefox'ta manuel proxy (ayarlama gerekirse)
 
@@ -211,6 +232,7 @@ otomatik öneriyle birlikte listelenir:
 | Dosya | İşlev |
 |---|---|
 | `mebbypass/core.py` | Çekirdek: proxy, DoH, SNI keşif, gsettings, Server, kilit |
+| `mebbypass/fronting.py` | Alan adı önleme: engel sınaması, ön yüz SNI keşfi, yerel CA, HTTP/1.1 aktarımı |
 | `mebbypass/__main__.py` | Komut satırı sarmalayıcısı |
 | `mebbypass/diagnosis.py` | Otomatik teşhis + masaüstü MD raporu |
 | `mebbypass/gui.py` | GTK3 arayüzü |
@@ -224,6 +246,13 @@ gsettings yedeği: `~/.mebbypass/gsettings-yedek.json`
 
 ## 🚧 Sınırlamalar
 
+- Alan adı önleme, hedefin IP'sinin ağ geçidinin muaf tuttuğu bir SNI ile
+  aynı sunucu/kenar noktayı paylaşmasına bağlıdır (ör. Meta ailesi:
+  Instagram, Facebook, Threads). Cloudflare ve Akamai gibi CDN'ler
+  uyumsuz SNI'yı el sıkışmada reddeder; bu sitelerde (ör. x.com, TikTok)
+  ön yüz SNI'sı bulunamaz ve istek doğrudan yola düşer. Bu durum logda
+  "uygun ön yüz SNI yok" satırıyla görünür. Genel çözüm, izinli bir alan
+  adından geçen bir tünel sunucusudur.
 - SNI kamufle, hedefin **CDN arkasında** olması ve sunucunun SNI'si
   uymayan TLS'yi kabul etmesi durumunda çalışır. Doğrudan IP sunan
   bazı sitelerde veya sertifika-SNI çapraz kontrolü yapan ağlarda
@@ -236,6 +265,20 @@ gsettings yedeği: `~/.mebbypass/gsettings-yedek.json`
   gibi görünür, şifreleme standart TLS'dir.
 
 ## 🗒️ Sürüm notları
+
+**0.2.0 — alan adı önleme ve yerel sertifika otoritesi**
+
+- TLS inceleyen okul ağlarında (MEB "MEB Erişim Engeli" 503) engelli
+  alan adları için `mebbypass/fronting.py` eklendi: doğrudan engel
+  sayfası sınanır, ağ geçidinin muaf tuttuğu ön yüz SNI'sı bulunur
+  (`api.whatsapp.net`, `whatsapp.com`, `wa.me`), tarayıcıya
+  `~/.mebbypass/ca` altındaki yerel CA ile imzalı hedef sertifikası
+  sunulur ve HTTP/1.1 istekleri (keep-alive, chunked, 100-continue,
+  WebSocket yükseltmesi dâhil) ön yüz bağlantısına aktarılır.
+- Kök olarak `--sistem` ile başlatıldığında yerel CA sistem güven
+  depolarına, Firefox politikasına ve `certutil` varsa Chrome NSS
+  deposuna eklenir; kaldırma ve `--geri-al` bu kayıtları temizler.
+- Sürüm 0.2.0; `.deb` yeniden paketlendi.
 
 **0.1.1 — dayanıklılık ve güvenlik düzeltmeleri**
 

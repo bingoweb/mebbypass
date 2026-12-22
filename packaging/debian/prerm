@@ -16,6 +16,29 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     rm -f "$HOME/.mebbypass/mebbypass.lock" 2>/dev/null || true
     rm -f "$HOME/.mebbypass/mebbypass.pid" 2>/dev/null || true
 
+    # Yerel sertifika otoritesinin güven kayıtlarını kaldır (sistem, Firefox
+    # politikası, Chrome NSS depoları). Özel anahtar kullanıcı klasöründe
+    # kalır; isteyen kaldırabilir.
+    rm -f /usr/local/share/ca-certificates/mebbypass-ca.crt 2>/dev/null || true
+    if command -v update-ca-certificates >/dev/null 2>&1; then
+        update-ca-certificates >/dev/null 2>&1 || true
+    fi
+    for d in /etc/firefox-esr/policies /etc/firefox/policies; do
+        if [ -f "$d/policies.json" ] && grep -q mebbypass "$d/policies.json" 2>/dev/null; then
+            rm -f "$d/policies.json"
+        fi
+    done
+    if command -v certutil >/dev/null 2>&1; then
+        for db in /home/*/.pki/nssdb; do
+            [ -d "$db" ] || continue
+            certutil -d "sql:$db" -D -n mebbypass >/dev/null 2>&1 || true
+            u=$(stat -c %U "$db" 2>/dev/null || true)
+            if [ -n "$u" ]; then
+                chown -R "$u":"$u" "$db" 2>/dev/null || true
+            fi
+        done
+    fi
+
     if command -v python3 >/dev/null 2>&1; then
         python3 -X utf8 -m mebbypass --geri-al >/dev/null 2>&1 || true
     fi

@@ -33,6 +33,8 @@ import threading
 import time
 import urllib.parse
 
+from . import fronting
+
 LISTEN_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
 PORT_CANDIDATES = [8080, 8081, 8888, 9090, 3128, 8443, 1080]
@@ -724,6 +726,24 @@ def handle_connect(client: socket.socket, target: str, chunk: int) -> None:
         client.close()
         return
 
+    # MEB ağı TLS'yi sonlandırıp Host başlığına bakarak engelliyorsa
+    # (engel sayfası 503 "MEB Erişim Engeli") hedef için alan adı
+    # önleme + yerel sertifikayla HTTP aktarımı kullanılır.
+    if port == 443:
+        karar = fronting.decide(host, ips)
+        if karar.get("mode") == "front":
+            try:
+                client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                fronting.serve_fronted(client, host, ips, karar["sni"])
+            except OSError:
+                pass
+            finally:
+                try:
+                    client.close()
+                except OSError:
+                    pass
+            return
+
     upstream, ip = None, None
     for cand in ips:
         try:
@@ -1052,6 +1072,11 @@ def write_env_files(port: int, on: bool) -> None:
 def set_system(port: int, on: bool) -> None:
     set_firefox_proxy(port, on)
     write_env_files(port, on)
+    if not on:
+        try:
+            fronting.uninstall_trust_if_root()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------- sunucu

@@ -28,6 +28,7 @@ import time
 
 from .core import (DEFAULT_PORT, LISTEN_HOST, LOG_FILE, AlreadyRunning,
                    Server, log, run_self_test, set_system)
+from . import fronting
 
 
 def main() -> None:
@@ -108,6 +109,13 @@ def main() -> None:
 
     if args.sistem:
         set_system(server.port, on=True)
+        if fronting.ensure_ca():
+            if fronting.install_trust_if_root():
+                log("yerel sertifika otoritesi güvenilen köklere eklendi")
+            else:
+                log("yerel sertifika otoritesi hazır: %s (tarayıcının "
+                    "güvenmesi için kurulum betiği kök olarak ekler)"
+                    % fronting.CA_CRT)
     else:
         print("İpucu: tarayıcı proxy'sini otomatik ayarlamak için "
               "'--sistem' ile başlatın.")
