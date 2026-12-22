@@ -1,0 +1,8 @@
+{
+  // mebbypass tünel işçisi. Deploy: bu klasörde `wrangler deploy`
+  // Token: `wrangler secret put TUNNEL_TOKEN` (istemciye ~/.mebbypass/tunnel.json)
+  "name": "mebbypass-edge",
+  "main": "src/index.js",
+  "compatibility_date": "2026-09-01",
+  "workers_dev": true
+}

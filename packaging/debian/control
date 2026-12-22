@@ -7,7 +7,7 @@ Depends: python3 (>= 3.9), python3-gi, gir1.2-gtk-3.0
 Recommends: firefox-esr | firefox, gir1.2-xapp-1.0
 Maintainer: bingoweb <bingoweb@users.noreply.github.com>
 Description: MEB/f@tih okul ağı filtrelerini aşan sunucusuz yerel proxy
- MEB/f@tih okul ağlarında SNI tabanlı filtrelemeyi aşan, dört katmanlı
+ MEB/f@tih okul ağlarında SNI tabanlı filtrelemeyi aşan, dört katmanlı + isteğe bağlı uç tüneli
  (DoH DNS + SNI kamufle + ClientHello parçalama + alan adı önleme) yerel
  HTTP proxy.
  Pardus ETAP 23 akıllı tahtalarda doğrudan çalışır; sunucu gerektirmez

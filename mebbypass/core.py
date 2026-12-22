@@ -33,6 +33,8 @@ import threading
 import time
 import urllib.parse
 
+from . import fronting, tunnel
+
 from . import fronting
 
 LISTEN_HOST = "127.0.0.1"
@@ -743,6 +745,28 @@ def handle_connect(client: socket.socket, target: str, chunk: int) -> None:
                 except OSError:
                     pass
             return
+        # Ön yüz SNI'sı bulunamadıysa ve tünel yapılandırılmışsa trafiği
+        # izinli workers.dev ucundaki işçi üzerinden aktar (TLS uçtan uca
+        # kalır; Cloudflare, Akamai gibi CDN'lerdeki engelli siteler açılır).
+        if karar.get("blocked") and tunnel.available():
+            try:
+                ws = tunnel.open_tunnel(host, port)
+            except (OSError, ssl.SSLError) as e:
+                log(f"tünel açılamadı ({host}): {e}")
+            else:
+                try:
+                    log(f"tünel: {host}:{port} işçi üzerinden aktarılıyor")
+                    client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    tunnel.bridge(client, ws)
+                except OSError:
+                    pass
+                finally:
+                    ws.close()
+                    try:
+                        client.close()
+                    except OSError:
+                        pass
+                return
 
     upstream, ip = None, None
     for cand in ips:

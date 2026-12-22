@@ -442,6 +442,7 @@ def decide(host: str, ips: list) -> dict:
                     break
             if not found:
                 ttl = 120.0
+                res = {"mode": "direct", "blocked": True}
                 _log("alan adı önleme: %s engelli, uygun ön yüz SNI yok"
                      % host)
     except Exception as e:  # keşif asla proxy akışını bozmasın

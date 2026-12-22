@@ -2,7 +2,7 @@
 
 # 🛰️ mebbypass
 
-[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.2.0-blue)](#)
+[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.3.0-blue)](#)
 [![python](https://img.shields.io/badge/Python-3.9%2B-informational?logo=python&logoColor=white)](https://www.python.org)
 [![platform](https://img.shields.io/badge/platform-Pardus%20ETAP%2023%20%7C%20Debian%2012-green)](#)
 [![arayüz](https://img.shields.io/badge/aray%C3%BCz-GTK3-purple)](#)
@@ -45,6 +45,7 @@ fragmentation — with a GTK interface, self-diagnostics and an installable
 | 🎭 | **SNI kamufle** | Bağlantı gerçek IP'ye kurulur; TLS ClientHello'daki SNI, MEB'de izinli bir domain (WhatsApp/Google/MEB…) olarak gönderilir. CDN'ler uyumsuz SNI'yı kabul ettiği için **sertifika yüklemeye gerek yoktur** |
 | ✂️ | **ClientHello parçalama** | DPI'yı şaşırtmak için ilk TLS kaydı 8 baytlık segmentlere bölünür (istenirse kapatılır) |
 | 🪪 | **Alan adı önleme (fronting)** | Ağ geçidi TLS'yi çözüp `Host` başlığına göre engelliyorsa (MEB "Erişim Engeli" 503) engelli alan adı, incelemeden muaf bir SNI (ör. `api.whatsapp.net`) ve yerel sertifika otoritesiyle aktarılır |
+| 🛰️ | **Uç tüneli (isteğe bağlı)** | Ön yüz SNI'sı bulunamayan engelli siteler, izinli `workers.dev` ucundaki `mebbypass-edge` işçisine açılan WebSocket tünelinden geçirilir (TLS uçtan uca, sertifika değişmez) |
 
 Ayrıca: GTK3 **grafik arayüzü** (tepsi desteğiyle), **otomatik teşhis
 sistemi** (masaüstüne Markdown rapor yazar), **gsettings/Firefox
@@ -196,6 +197,17 @@ Teşhis, çalışan proxy'nin port dosyasına ve kilidine dokunmaz.
    `~/.mebbypass/ca/ca.crt` dosyasını tarayıcıya bir kez elle
    güvenilir kök olarak ekleyin. Kaldırma ve `--geri-al` bu kayıtları
    temizler.
+5. **Uç tüneli (isteğe bağlı)** — Engelli bir alan adı için ön yüz SNI'sı
+   da yoksa (Cloudflare, Akamai gibi uyumsuz SNI'yı reddeden CDN'ler)
+   ve `~/.mebbypass/tunnel.json` içinde bir tünel adresi varsa
+   (`{"url": "wss://mebbypass-edge.<alt>.workers.dev/tunnel?k=TOKEN"}`),
+   proxy izinli `workers.dev` ucundaki `mebbypass-edge` işçisine bir
+   WebSocket açar; işçi hedefin gerçek TCP bağlantısını kurar ve ham
+   baytları iki yöne aktarır (`cloudflare:sockets`). Tarayıcı TLS'i
+   uçtan uca hedef siteyle kurar; okul ağı yalnızca izinli alan adını
+   görür. İşçinin kaynağı `edge/` klasöründedir; deploy için orada
+   `wrangler deploy` ve `wrangler secret put TUNNEL_TOKEN` çalıştırılır.
+   Tünel yapılandırılmamışsa bu adım atlanır ve istek doğrudan yola düşer.
 
 ## 🔧 Firefox'ta manuel proxy (ayarlama gerekirse)
 
@@ -233,6 +245,8 @@ otomatik öneriyle birlikte listelenir:
 |---|---|
 | `mebbypass/core.py` | Çekirdek: proxy, DoH, SNI keşif, gsettings, Server, kilit |
 | `mebbypass/fronting.py` | Alan adı önleme: engel sınaması, ön yüz SNI keşfi, yerel CA, HTTP/1.1 aktarımı |
+| `mebbypass/tunnel.py` | Uç tüneli istemcisi: WebSocket (RFC 6455) ile işçiye ham aktarım |
+| `edge/` | `mebbypass-edge` Cloudflare Worker işçisi (WebSocket ↔ TCP tüneli) |
 | `mebbypass/__main__.py` | Komut satırı sarmalayıcısı |
 | `mebbypass/diagnosis.py` | Otomatik teşhis + masaüstü MD raporu |
 | `mebbypass/gui.py` | GTK3 arayüzü |
@@ -251,8 +265,8 @@ gsettings yedeği: `~/.mebbypass/gsettings-yedek.json`
   Instagram, Facebook, Threads). Cloudflare ve Akamai gibi CDN'ler
   uyumsuz SNI'yı el sıkışmada reddeder; bu sitelerde (ör. x.com, TikTok)
   ön yüz SNI'sı bulunamaz ve istek doğrudan yola düşer. Bu durum logda
-  "uygun ön yüz SNI yok" satırıyla görünür. Genel çözüm, izinli bir alan
-  adından geçen bir tünel sunucusudur.
+  "uygun ön yüz SNI yok" satırıyla görünür; tünel yapılandırılmışsa bu
+  istekler `mebbypass-edge` işçisi üzerinden aktarılır.
 - SNI kamufle, hedefin **CDN arkasında** olması ve sunucunun SNI'si
   uymayan TLS'yi kabul etmesi durumunda çalışır. Doğrudan IP sunan
   bazı sitelerde veya sertifika-SNI çapraz kontrolü yapan ağlarda
@@ -265,6 +279,18 @@ gsettings yedeği: `~/.mebbypass/gsettings-yedek.json`
   gibi görünür, şifreleme standart TLS'dir.
 
 ## 🗒️ Sürüm notları
+
+**0.3.0 — uç tüneli (Cloudflare Worker)**
+
+- `mebbypass/tunnel.py`: yalnızca standart kitaplıkla WebSocket (RFC 6455)
+  istemcisi; engelli ve ön yüz SNI'sı bulunamayan alan adlarını izinli
+  `workers.dev` ucundaki işçiye açılan tünelle aktarır (TLS uçtan uca).
+- `edge/`: `mebbypass-edge` Cloudflare Worker işçisi — WebSocket ikili
+  çerçevelerini `cloudflare:sockets` TCP bağlantısına aktarır; isteğe
+  bağlı `TUNNEL_TOKEN` gizli anahtarıyla korunur.
+- Yapılandırma: `~/.mebbypass/tunnel.json` (`{"url": "wss://.../tunnel?k=..."}`)
+  ya da `MEBBYPASS_TUNNEL_URL`. Dosya yoksa tünel kapalıdır.
+- Sürüm 0.3.0.
 
 **0.2.0 — alan adı önleme ve yerel sertifika otoritesi**
 
