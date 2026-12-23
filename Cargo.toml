@@ -1,0 +1,53 @@
+[package]
+name = "mebbypass"
+version = "0.6.0"
+edition = "2021"
+license = "MIT"
+description = "MEB/f@tih okul ağı filtrelerini aşan yerel HTTP proxy (Rust)"
+default-run = "mebbypass"
+
+[[bin]]
+name = "mebbypass"
+path = "src/main.rs"
+
+[[bin]]
+name = "paketle"
+path = "src/bin/paketle.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+webpki-roots = "1"
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+bytes = "1"
+futures-util = "0.3"
+rcgen = { version = "0.14", features = ["pem", "ring", "x509-parser"] }
+chacha20 = "0.10"
+sha2 = "0.10"
+sha1 = "0.10"
+rand = "0.8"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+gtk = "0.18"
+glib = "0.18"
+gdk = "0.18"
+ksni = "=0.2.2"
+time = { version = "0.3", features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+libc = "0.2"
+x509-parser = "0.18"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+panic = "abort"
+codegen-units = 4

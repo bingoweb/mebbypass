@@ -1,4 +1,4 @@
+target/
 dist/
-__pycache__/
-*.pyc
-AGENTS.md
+node_modules/
+.DS_Store

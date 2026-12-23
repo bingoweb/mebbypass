@@ -21,6 +21,11 @@ const T_OPEN = 1;
 const T_DATA = 2;
 const T_CLOSE = 3;
 const MAX_STREAMS = 256;
+// v4: Cloudflare'de barındırılan engelli siteler için Worker fetch() kipi.
+const T_FETCH = 4;
+const T_ENDREQ = 5;
+const T_RESPHEAD = 6;
+const MAX_FETCH_BODY = 16 * 1024 * 1024;
 
 function text(body, status = 200) {
   return new Response(body, {
@@ -130,17 +135,21 @@ export default {
     let enc = null;
     let rx = new Uint8Array(0);
     let closed = false;
-    const streams = new Map();     // sid -> {socket, writer, closed}
+    const streams = new Map();     // sid -> {socket, writer, closed} | {fetch, closed, reader}
+    const fetchReqs = new Map();   // sid -> {method, url, headers, chunks, size}
     let chain = Promise.resolve();
 
     const closeAll = () => {
       if (closed) return;
       closed = true;
       for (const st of streams.values()) {
+        st.closed = true;
+        try { if (st.reader) st.reader.cancel(); } catch (e) {}
         try { if (st.writer) st.writer.abort(); } catch (e) {}
-        try { st.socket.close(); } catch (e) {}
+        try { if (st.socket) st.socket.close(); } catch (e) {}
       }
       streams.clear();
+      fetchReqs.clear();
       try { server.close(); } catch (e) {}
     };
 
@@ -167,13 +176,69 @@ export default {
 
     const closeStream = (sid) => {
       const st = streams.get(sid);
+      fetchReqs.delete(sid);
       if (st) {
         st.closed = true;
         streams.delete(sid);
+        try { if (st.reader) st.reader.cancel(); } catch (e) {}
         try { if (st.writer) st.writer.abort(); } catch (e) {}
-        try { st.socket.close(); } catch (e) {}
+        try { if (st.socket) st.socket.close(); } catch (e) {}
       }
       sendPacket(T_CLOSE, sid, new Uint8Array(0));
+    };
+
+    const runFetch = async (sid, req) => {
+      if (closed) return;
+      if (streams.size >= MAX_STREAMS) { closeStream(sid); return; }
+      const st = { fetch: true, closed: false, reader: null };
+      streams.set(sid, st);
+      let headSent = false;
+      try {
+        const method = String(req.method || "GET").toUpperCase();
+        const url = String(req.url || "");
+        if (!/^https?:\/\//i.test(url)) throw new Error("URL gecersiz");
+        const headers = new Headers();
+        for (const [k, v] of req.headers || []) {
+          const ks = String(k).toLowerCase();
+          if (ks === "host" || ks === "connection" || ks === "content-length" ||
+              ks === "transfer-encoding" || ks === "upgrade") continue;
+          try { headers.append(String(k), String(v)); } catch (e) {}
+        }
+        const init = { method, headers, redirect: "manual" };
+        if (method !== "GET" && method !== "HEAD" && req.size > 0) {
+          const body = new Uint8Array(req.size);
+          let off = 0;
+          for (const c of req.chunks) { body.set(c, off); off += c.length; }
+          init.body = body;
+        }
+        const resp = await fetch(url, init);
+        if (st.closed || closed) return;
+        const hs = [];
+        resp.headers.forEach((v, k) => hs.push([k, v]));
+        sendPacket(T_RESPHEAD, sid, new TextEncoder().encode(JSON.stringify({ status: resp.status, headers: hs })));
+        headSent = true;
+        if (resp.body) {
+          const reader = resp.body.getReader();
+          st.reader = reader;
+          while (!st.closed && !closed) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength) sendPacket(T_DATA, sid, value);
+          }
+        }
+      } catch (e) {
+        if (!headSent && !closed) {
+          sendPacket(T_RESPHEAD, sid, new TextEncoder().encode(JSON.stringify({
+            status: 502,
+            headers: [["content-type", "text/plain; charset=utf-8"]],
+          })));
+          sendPacket(T_DATA, sid, new TextEncoder().encode("fetch hatasi: " + String(e && e.message || e)));
+        }
+      }
+      if (streams.has(sid) && !st.closed) {
+        streams.delete(sid);
+        sendPacket(T_CLOSE, sid, new Uint8Array(0));
+      }
     };
 
     const openStream = (sid, host, port) => {
@@ -210,18 +275,45 @@ export default {
       if (ptype === T_OPEN) {
         const target = JSON.parse(new TextDecoder().decode(payload));
         openStream(sid, String(target.host || "").trim(), parseInt(target.port, 10));
+      } else if (ptype === T_FETCH) {
+        let meta;
+        try { meta = JSON.parse(new TextDecoder().decode(payload)); } catch (e) { closeStream(sid); return; }
+        if (fetchReqs.has(sid) || streams.has(sid)) { closeStream(sid); return; }
+        fetchReqs.set(sid, {
+          method: String(meta.method || "GET"),
+          url: String(meta.url || ""),
+          headers: Array.isArray(meta.headers) ? meta.headers : [],
+          chunks: [],
+          size: 0,
+        });
+      } else if (ptype === T_ENDREQ) {
+        const req = fetchReqs.get(sid);
+        if (req) {
+          fetchReqs.delete(sid);
+          runFetch(sid, req);
+        }
       } else if (ptype === T_DATA) {
+        const fr = fetchReqs.get(sid);
+        if (fr && payload.length) {
+          if (fr.size + payload.length > MAX_FETCH_BODY) { fetchReqs.delete(sid); closeStream(sid); return; }
+          fr.chunks.push(payload);
+          fr.size += payload.length;
+          return;
+        }
         const st = streams.get(sid);
         if (st && payload.length) {
+          if (st.fetch) return;
           try { await st.writer.write(payload); } catch (e) { closeStream(sid); }
         }
       } else if (ptype === T_CLOSE) {
         const st = streams.get(sid);
+        fetchReqs.delete(sid);
         if (st) {
           st.closed = true;
           streams.delete(sid);
+          try { if (st.reader) st.reader.cancel(); } catch (e) {}
           try { if (st.writer) st.writer.abort(); } catch (e) {}
-          try { st.socket.close(); } catch (e) {}
+          try { if (st.socket) st.socket.close(); } catch (e) {}
         }
       }
     };

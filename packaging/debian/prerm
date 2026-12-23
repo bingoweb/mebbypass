@@ -2,7 +2,7 @@
 set -e
 
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
-    pkill -f "python3 -X utf8 -m mebbypass" 2>/dev/null || true
+    pkill -f "/usr/bin/mebbypass --sistem" 2>/dev/null || true
 
     # Otomatik başlatma birimleri paketle birlikte kaldırılmalı; aksi hâlde
     # paket silindikten sonra her açılışta var olmayan bir komut çalışır.
@@ -17,8 +17,7 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     rm -f "$HOME/.mebbypass/mebbypass.pid" 2>/dev/null || true
 
     # Yerel sertifika otoritesinin güven kayıtlarını kaldır (sistem, Firefox
-    # politikası, Chrome NSS depoları). Özel anahtar kullanıcı klasöründe
-    # kalır; isteyen kaldırabilir.
+    # politikası, Chrome NSS depoları).
     rm -f /usr/local/share/ca-certificates/mebbypass-ca.crt 2>/dev/null || true
     if command -v update-ca-certificates >/dev/null 2>&1; then
         update-ca-certificates >/dev/null 2>&1 || true
@@ -39,8 +38,8 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
         done
     fi
 
-    if command -v python3 >/dev/null 2>&1; then
-        python3 -X utf8 -m mebbypass --geri-al >/dev/null 2>&1 || true
+    if [ -x /usr/bin/mebbypass ]; then
+        /usr/bin/mebbypass --geri-al >/dev/null 2>&1 || true
     fi
 fi
 

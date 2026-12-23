@@ -12,5 +12,5 @@ fi
 
 echo "mebbypass kuruldu."
 echo "  Grafik arayüz  : Uygulamalar menüsünde 'mebbypass' veya 'mebbypass-gui'"
-echo "  Komut satırı   : python3 -m mebbypass --sistem"
-echo "  Otomatik teşhis: python3 -m mebbypass --tani   (rapor masaüstüne)"
+echo "  Komut satırı   : mebbypass --sistem"
+echo "  Otomatik teşhis: mebbypass --tani   (rapor masaüstüne)"

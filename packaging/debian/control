@@ -2,14 +2,12 @@ Package: mebbypass
 Version: @VERSION@-1
 Section: net
 Priority: optional
-Architecture: all
-Depends: python3 (>= 3.9), python3-gi, gir1.2-gtk-3.0
-Recommends: firefox-esr | firefox, gir1.2-xapp-1.0
+Architecture: amd64
+Depends: libc6 (>= 2.36), libgcc-s1, libgtk-3-0, libdbus-1-3
+Recommends: firefox-esr | firefox, libnss3-tools, libxapp1
 Maintainer: bingoweb <bingoweb@users.noreply.github.com>
 Description: MEB/f@tih okul ağı filtrelerini aşan sunucusuz yerel proxy
- MEB/f@tih okul ağlarında SNI tabanlı filtrelemeyi aşan, dört katmanlı + isteğe bağlı uç tüneli
- (DoH DNS + SNI kamufle + ClientHello parçalama + alan adı önleme) yerel
- HTTP proxy.
- Pardus ETAP 23 akıllı tahtalarda doğrudan çalışır; sunucu gerektirmez
- ve yalnızca Python standart kitaplığını kullanır. GTK3 arayüzü ve
- masaüstüne rapor yazan otomatik teşhis sistemi içerir.
+ MEB/f@tih okul ağlarında SNI tabanlı filtrelemeyi aşan, çok katmanlı + isteğe bağlı uç tüneli
+ (DoH DNS + SNI kamufle + ClientHello parçalama + alan adı önleme + şifreli çoklu akışlı tünel)
+ yerel HTTP proxy. Rust ile yazılmıştır; Pardus ETAP 23 akıllı tahtalarda doğrudan çalışır.
+ GTK3 arayüzü, masaüstüne rapor yazan otomatik teşhis sistemi ve koruma nöbetçisi içerir.
