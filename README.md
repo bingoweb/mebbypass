@@ -2,7 +2,7 @@
 
 # 🛰️ mebbypass
 
-[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.5.0-blue)](#)
+[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.5.1-blue)](#)
 [![python](https://img.shields.io/badge/Python-3.9%2B-informational?logo=python&logoColor=white)](https://www.python.org)
 [![platform](https://img.shields.io/badge/platform-Pardus%20ETAP%2023%20%7C%20Debian%2012-green)](#)
 [![arayüz](https://img.shields.io/badge/aray%C3%BCz-GTK3-purple)](#)
@@ -286,6 +286,14 @@ gsettings yedeği: `~/.mebbypass/gsettings-yedek.json`
   gibi görünür, şifreleme standart TLS'dir.
 
 ## 🗒️ Sürüm notları
+
+**0.5.1 — grafik arayüz düzeltmeleri**
+
+- `mebbypass/gui.py`: `Gdk` için `gi.require_version("Gdk", "3.0")` ve
+  `Pango` 1.0 açıkça bildirildi; ortamda önceden yüklenen Gdk 4.0 ile
+  çakışıp "GTK arayüzü kullanılamıyor" hatası veren açılış düzeltildi.
+- `status_sub.set_wrap(True)` → `set_line_wrap(True)` (GTK3'te böyle bir
+  yöntem yok; pencere açılırken AttributeError veriyordu).
 
 **0.5.0 — hızlı ve çoklu akışlı tünel (hız düzeltmeleri)**
 

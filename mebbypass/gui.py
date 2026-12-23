@@ -22,7 +22,11 @@ import sys
 import threading
 
 import gi
+# GdkPango/GLib'den önce Gdk'nın 3.0 olduğunu açıkça belirt; aksi hâlde
+# ortamda önceden yüklenmiş Gdk 4.0 ile çakışıp arayüz açılmıyor.
+gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")  # noqa: E402 (Cinnamon'un GTK3'ü)
+gi.require_version("Pango", "1.0")
 from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
 from .core import (DEFAULT_PORT, LOG_FILE, AlreadyRunning, Server, log,
@@ -151,7 +155,7 @@ class AppWindow(Gtk.Window):
         self.status_sub.get_style_context().add_class("mbp-sub")
         self.status_sub.get_style_context().add_class("dim-label")
         self.status_sub.set_xalign(0.0)
-        self.status_sub.set_wrap(True)
+        self.status_sub.set_line_wrap(True)
         card.pack_start(self.status_sub, False, False, 0)
 
         # ---- Ayarlar kartı
