@@ -2,7 +2,7 @@
 
 # 🛰️ mebbypass
 
-[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.5.1-blue)](#)
+[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.5.2-blue)](#)
 [![python](https://img.shields.io/badge/Python-3.9%2B-informational?logo=python&logoColor=white)](https://www.python.org)
 [![platform](https://img.shields.io/badge/platform-Pardus%20ETAP%2023%20%7C%20Debian%2012-green)](#)
 [![arayüz](https://img.shields.io/badge/aray%C3%BCz-GTK3-purple)](#)
@@ -286,6 +286,17 @@ gsettings yedeği: `~/.mebbypass/gsettings-yedek.json`
   gibi görünür, şifreleme standart TLS'dir.
 
 ## 🗒️ Sürüm notları
+
+**0.5.2 — arayüz arka plandaki proxy'yi görüyor**
+
+- Grafik arayüz artık yalnız kendi başlattığı sunucuya bakmıyor:
+  `~/.mebbypass/mebbypass.pid` ve `port` dosyalarını iki saniyede bir
+  denetleyip arka planda çalışan proxy'yi (otomatik başlatma, systemd
+  birimi, önceki arka plan süreci) "Çalışıyor · arka planda" olarak
+  gösteriyor. Durdur düğmesi bu süreci de sonlandırıyor.
+- Kullanıcı proxy'yi elle durdurduğunda `~/.mebbypass/kullanici-durdu`
+  işareti yazılıyor; açılış koruma nöbetçisi bunu görüp çalışmayı geri
+  almıyor. Proxy yeniden başlayınca işaret siliniyor.
 
 **0.5.1 — grafik arayüz düzeltmeleri**
 

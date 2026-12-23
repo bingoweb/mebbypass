@@ -1152,9 +1152,30 @@ def write_env_files(port: int, on: bool) -> None:
                 log(f"~/.{fn} yazılamadı: {e}")
 
 
+USER_STOP_FILE = os.path.join(STATE_DIR, "kullanici-durdu")
+
+
+def _mark_user_stop(on: bool) -> None:
+    """Kullanıcının proxy'yi elle durdurduğunu işaretler.
+
+    Guard bu işareti görünce proxy'nin kapalı olmasını beklenen bir durum
+    sayar ve geri alma başlatmaz. Proxy yeniden başlayınca işaret silinir.
+    """
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        if on:
+            with open(USER_STOP_FILE, "w", encoding="utf-8") as f:
+                f.write(str(int(time.time())))
+        elif os.path.exists(USER_STOP_FILE):
+            os.remove(USER_STOP_FILE)
+    except OSError:
+        pass
+
+
 def set_system(port: int, on: bool) -> None:
     set_firefox_proxy(port, on)
     write_env_files(port, on)
+    _mark_user_stop(not on)
     if not on:
         try:
             fronting.uninstall_trust_if_root()
@@ -1380,6 +1401,7 @@ class Server:
         self._running = True
         if locked:
             _write_pid_files()
+            _mark_user_stop(False)
         self._write_port_file()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()

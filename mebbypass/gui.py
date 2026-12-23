@@ -17,9 +17,11 @@ Kullanım:  python3 -m mebbypass --gui   (ya da mebbypass-gui komutu)
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
+import time
 
 import gi
 # GdkPango/GLib'den önce Gdk'nın 3.0 olduğunu açıkça belirt; aksi hâlde
@@ -29,8 +31,11 @@ gi.require_version("Gtk", "3.0")  # noqa: E402 (Cinnamon'un GTK3'ü)
 gi.require_version("Pango", "1.0")
 from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
-from .core import (DEFAULT_PORT, LOG_FILE, AlreadyRunning, Server, log,
-                   pid_alive, set_system, spawn_background)
+from .core import (DEFAULT_PORT, LOG_FILE, STATE_DIR, AlreadyRunning, Server,
+                   log, pid_alive, set_system, spawn_background)
+
+_PID_FILE = os.path.join(STATE_DIR, "mebbypass.pid")
+_PORT_FILE = os.path.join(STATE_DIR, "port")
 
 _CSS = b"""
 .mbp-card {
@@ -105,6 +110,8 @@ class AppWindow(Gtk.Window):
     def __init__(self) -> None:
         super().__init__(title="mebbypass")
         self.server = None
+        self._external_pid = 0
+        self._external_port = 0
         self._log_offset = 0
         self._hidden_hinted = False
         self.set_default_size(580, 500)
@@ -228,8 +235,64 @@ class AppWindow(Gtk.Window):
         self.tray = None
         self._setup_tray()
 
-        self._append("mebbypass arayüzü hazır. Başlat'a basın.\n")
+        self._append("mebbypass arayüzü hazır.\n")
         GLib.timeout_add(1500, self._poll_log)
+        # Açılışta arka planda çalışan proxy varsa (otomatik başlatma,
+        # systemd birimi, önceki arka plan süreci) arayüz onu görsün.
+        self._refresh_external()
+        GLib.timeout_add(2000, self._poll_state)
+
+    # ---------------------------------------- arka plandaki proxy tespiti
+
+    def _external_running(self):
+        """Arka planda çalışan mebbypass sürecini (pid + port dosyası) bulur."""
+        try:
+            with open(_PID_FILE, encoding="utf-8") as f:
+                pid = int(f.read().strip())
+            with open(_PORT_FILE, encoding="utf-8") as f:
+                port = int(f.read().strip())
+        except (OSError, ValueError):
+            return 0, 0
+        if pid <= 0 or port <= 0 or not pid_alive(pid):
+            return 0, 0
+        # Linux'ta pid'in gerçekten mebbypass olduğunu doğrula.
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                cmd = f.read().lower()
+            if cmd and b"mebbypass" not in cmd:
+                return 0, 0
+        except OSError:
+            pass
+        return pid, port
+
+    def _gsettings_on(self) -> bool:
+        try:
+            r = subprocess.run(
+                ["gsettings", "get", "org.gnome.system.proxy", "mode"],
+                capture_output=True, text=True, timeout=3)
+            return r.stdout.strip().strip("'") == "manual"
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def _refresh_external(self) -> bool:
+        if self.server is not None:
+            return False
+        pid, port = self._external_running()
+        if pid and (pid != self._external_pid or port != self._external_port):
+            self._external_pid, self._external_port = pid, port
+            self._set_running(port, self._gsettings_on(), background=True)
+            self._append("[gui] arka planda çalışan proxy bulundu "
+                         "(PID %d, port %d)\n" % (pid, port))
+        elif not pid and self._external_pid:
+            self._external_pid = 0
+            self._external_port = 0
+            self._set_stopped("Arka plandaki proxy kapandı")
+            self._append("[gui] arka plandaki proxy artık çalışmıyor\n")
+        return False
+
+    def _poll_state(self) -> bool:
+        self._refresh_external()
+        return True
 
     # ------------------------------------------------ tepsi (system tray)
 
@@ -337,16 +400,24 @@ class AppWindow(Gtk.Window):
                      "devam ediyor. Geri açmak: tepsi simgesine tıklayın. "
                      "Tam çıkış: tepsi menüsü > Çıkış.\n")
 
+    def _is_running(self) -> bool:
+        return self.server is not None or self._external_pid != 0
+
+    def _active_port(self) -> int:
+        if self.server is not None:
+            return self.server.port
+        return self._external_port
+
     def _sync_menu(self) -> None:
-        running = self.server is not None
+        running = self._is_running()
         self.mi_start.set_sensitive(not running)
         self.mi_stop.set_sensitive(running)
 
     def _sync_tray_tooltip(self) -> None:
         if self.tray is None:
             return
-        if self.server is not None:
-            txt = "mebbypass — ÇALIŞIYOR (port %d)" % self.server.port
+        if self._is_running():
+            txt = "mebbypass — ÇALIŞIYOR (port %d)" % self._active_port()
         else:
             txt = "mebbypass — durduruldu"
         if self._tray_kind == "xapp":
@@ -371,11 +442,16 @@ class AppWindow(Gtk.Window):
             sc.remove_class("mbp-run")
             sc.add_class("mbp-stop")
 
-    def _set_running(self, port: int, sistem: bool) -> None:
+    def _set_running(self, port: int, sistem: bool,
+                     background: bool = False) -> None:
         self.status_big.set_text("Çalışıyor")
-        self.status_sub.set_text(
-            "http://127.0.0.1:%d · sistem proxy'si %s"
-            % (port, "AÇIK" if sistem else "KAPALI"))
+        sub = ("http://127.0.0.1:%d · sistem proxy'si %s"
+               % (port, "AÇIK" if sistem else "KAPALI"))
+        if background:
+            sub += " · arka planda"
+        self.status_sub.set_text(sub)
+        self.port.set_value(port)
+        self.sw_system.set_active(bool(sistem))
         self._pill_set(True)
         self.btn_start.set_sensitive(False)
         self.btn_stop.set_sensitive(True)
@@ -386,6 +462,8 @@ class AppWindow(Gtk.Window):
         self._sync_tray_tooltip()
 
     def _set_stopped(self, note: str = "") -> None:
+        self._external_pid = 0
+        self._external_port = 0
         self.status_big.set_text("Durduruldu")
         sub = "Başlat'a basın — 8080 doluysa yedek port otomatik seçilir"
         if note:
@@ -418,13 +496,11 @@ class AppWindow(Gtk.Window):
             srv = Server(port=port, chunk=chunk, auto=True)
             srv.start()
         except AlreadyRunning as e:
-            GLib.idle_add(
-                self._show_error,
-                "mebbypass zaten çalışıyor (PID %d).\n\n"
-                "Mevcut proxy'yi durdurmak için:\n"
-                "  mebbypass-dur.sh stop\n"
-                "Ardından buradan yeniden başlatabilirsiniz." % e.pid)
-            GLib.idle_add(self._after_start_error)
+            # Zaten çalışan bir proxy var: arayüzü onu gösterecek şekilde
+            # eşitle, hata penceresi açma.
+            self._append("[gui] proxy zaten çalışıyor (PID %d); mevcut "
+                         "proxy gösteriliyor\n" % e.pid)
+            GLib.idle_add(self._after_already_running)
             return
         except OSError as e:
             GLib.idle_add(self._show_error,
@@ -451,17 +527,54 @@ class AppWindow(Gtk.Window):
         return False
 
     def _after_start_error(self) -> bool:
-        self._set_stopped("Başlatılamadı — ayrıntılar için Hata iletisine "
-                          "bakın")
+        if not self._refresh_external():
+            self._set_stopped("Başlatılamadı — ayrıntılar için Hata iletisine "
+                              "bakın")
+        return False
+
+    def _after_already_running(self) -> bool:
+        if not self._refresh_external():
+            # pid dosyası okunamadı (örnek: başka kullanıcı süreci):
+            # yine de çalışıyor bilgisini göster.
+            self._after_start_error()
         return False
 
     def on_stop(self, _w) -> None:
         self.btn_stop.set_sensitive(False)
         threading.Thread(target=self._worker_stop, daemon=True).start()
 
+    def _stop_external(self) -> bool:
+        """Arayüz dışında başlamış proxy sürecini durdurur."""
+        pid, port = self._external_running()
+        if not pid:
+            pid, port = self._external_pid, self._external_port
+        if not pid:
+            return False
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        deadline = time.monotonic() + 4.0
+        while pid_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            time.sleep(0.2)
+        try:
+            set_system(port, on=False)
+        except Exception:
+            pass
+        self._append("[gui] arka plandaki proxy durduruldu (PID %d)\n" % pid)
+        return True
+
     def _worker_stop(self) -> None:
         srv = self.server
         if srv is None:
+            if self._external_pid or self._external_running()[0]:
+                self._stop_external()
             GLib.idle_add(self._after_stop)
             return
         self.server = None
@@ -470,7 +583,11 @@ class AppWindow(Gtk.Window):
         GLib.idle_add(self._after_stop)
 
     def _after_stop(self) -> bool:
-        self._set_stopped("Durduruldu — sistem proxy ayarları geri alındı")
+        if self._external_pid:
+            note = "Durduruldu — arka plandaki proxy durduruldu"
+        else:
+            note = "Durduruldu — sistem proxy ayarları geri alındı"
+        self._set_stopped(note)
         self._append("[gui] proxy durduruldu, sistem ayarları geri alındı\n")
         return False
 
