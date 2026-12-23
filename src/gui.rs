@@ -628,7 +628,7 @@ pub fn run() {
     let header = gtk::HeaderBar::new();
     header.set_show_close_button(true);
     header.set_title(Some("mebbypass"));
-    header.set_subtitle(Some("MEB/f@tih bypass proxy"));
+    header.set_subtitle(Some("MEB bypass proxy"));
     let btn_start = icon_btn("Başlat", "media-playback-start-symbolic");
     let btn_stop = icon_btn("Durdur", "media-playback-stop-symbolic");
     let btn_tani = icon_btn("Teşhis", "system-search-symbolic");

@@ -70,6 +70,8 @@ pub const DEFAULT_FETCH_HOSTS: &[&str] = &[
     "serverfault.com",
     "askubuntu.com",
     "mathoverflow.net",
+    "x.com",
+    "twitter.com",
 ];
 
 pub fn parse_conf() -> Result<Conf, String> {
