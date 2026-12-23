@@ -105,6 +105,37 @@ fn ensure_ca_inner() -> Result<(), String> {
     Ok(())
 }
 
+/// CA özel anahtarını yükler; eski SEC1 (EC PRIVATE KEY) biçimindeyse
+/// openssl ile PKCS#8'e çevirir (rcgen PKCS#8 bekler).
+fn load_ca_key() -> Result<rcgen::KeyPair, String> {
+    let pem = fs::read_to_string(ca_key_path()).map_err(|e| e.to_string())?;
+    if let Ok(k) = rcgen::KeyPair::from_pem(&pem) {
+        return Ok(k);
+    }
+    let tmp = ca_dir().join("ca.key.pk8.tmp");
+    let out = Command::new("openssl")
+        .args(["pkey", "-in"])
+        .arg(ca_key_path())
+        .arg("-out")
+        .arg(&tmp)
+        .output();
+    if let Ok(o) = out {
+        if o.status.success() && tmp.exists() {
+            if let Ok(p2) = fs::read_to_string(&tmp) {
+                if let Ok(k) = rcgen::KeyPair::from_pem(&p2) {
+                    let _ = fs::rename(&tmp, ca_key_path());
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(ca_key_path(), fs::Permissions::from_mode(0o600));
+                    util::log("CA anahtarı PKCS#8 biçimine çevrildi");
+                    return Ok(k);
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err("CA anahtarı okunamadı (SEC1 biçimi çevrilemedi)".into())
+}
+
 fn safe_host(host: &str) -> String {
     if !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
         host.to_string()
@@ -119,8 +150,12 @@ pub async fn leaf_for(host: &str) -> Result<(PathBuf, PathBuf), String> {
     let crt_path = leaf_dir().join(format!("{base}.crt"));
     let key_path = leaf_dir().join(format!("{base}.key"));
     let _g = LEAF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let key_pem_ok = fs::read_to_string(&key_path)
+        .map(|k| k.starts_with("-----BEGIN PRIVATE KEY-----"))
+        .unwrap_or(false);
     let fresh = crt_path.exists()
         && key_path.exists()
+        && key_pem_ok
         && fs::metadata(&crt_path).and_then(|m| m.modified()).ok()
             >= fs::metadata(ca_crt_path()).and_then(|m| m.modified()).ok();
     if fresh {
@@ -129,8 +164,7 @@ pub async fn leaf_for(host: &str) -> Result<(PathBuf, PathBuf), String> {
     ensure_ca_inner()?;
     fs::create_dir_all(leaf_dir()).map_err(|e| e.to_string())?;
     let ca_pem = fs::read_to_string(ca_crt_path()).map_err(|e| e.to_string())?;
-    let ca_key_pem = fs::read_to_string(ca_key_path()).map_err(|e| e.to_string())?;
-    let ca_key = rcgen::KeyPair::from_pem(&ca_key_pem).map_err(|e| format!("CA anahtarı: {e}"))?;
+    let ca_key = load_ca_key()?;
     let issuer = rcgen::Issuer::from_ca_cert_pem(&ca_pem, ca_key)
         .map_err(|e| format!("CA sertifikası okunamadı: {e}"))?;
     let sh = safe_host(host);

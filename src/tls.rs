@@ -1,7 +1,6 @@
 //! TLS yardımcıları: kök sertifikalar, ClientHello parçalama sarmalayıcısı,
 //! rustls bağlantıları ve ham HTTP sınamaları.
 
-use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -14,7 +13,6 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::time::Sleep;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
@@ -120,7 +118,6 @@ pub struct FragStream<S> {
     inner: S,
     chunk: usize,
     remaining: usize,
-    delay: Option<Pin<Box<Sleep>>>,
 }
 
 impl<S> FragStream<S> {
@@ -129,7 +126,6 @@ impl<S> FragStream<S> {
             inner,
             chunk,
             remaining: if chunk > 0 { frag_bytes } else { 0 },
-            delay: None,
         }
     }
     pub fn into_inner(self) -> S {
@@ -157,23 +153,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FragStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if self.remaining > 0 && !buf.is_empty() {
-            if let Some(d) = self.delay.as_mut() {
-                if d.as_mut().poll(cx).is_pending() {
-                    return Poll::Pending;
-                }
-                self.delay = None;
-            }
             let n = self.chunk.min(self.remaining).min(buf.len());
             match Pin::new(&mut self.inner).poll_write(cx, &buf[..n]) {
                 Poll::Ready(Ok(k)) => {
                     self.remaining = self.remaining.saturating_sub(k);
-                    if self.remaining > 0 {
-                        self.delay = Some(Box::pin(tokio::time::sleep(Duration::from_micros(500))));
-                    }
                     Poll::Ready(Ok(k))
                 }
-                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                Poll::Pending => Poll::Pending,
+                other => other,
             }
         } else {
             Pin::new(&mut self.inner).poll_write(cx, buf)

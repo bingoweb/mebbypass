@@ -58,13 +58,30 @@ pub struct Conf {
     pub endpoints: Vec<Endpoint>,
     pub token: String,
     pub all: bool,
+    pub fetch_hosts: Vec<String>,
 }
+
+/// Ham tünelin bağlanamadığı (Cloudflare IP'si olmayan ama Worker'dan
+/// erişilemeyen) bilinen siteler; fetch kipiyle aktarılır.
+pub const DEFAULT_FETCH_HOSTS: &[&str] = &[
+    "stackoverflow.com",
+    "stackexchange.com",
+    "superuser.com",
+    "serverfault.com",
+    "askubuntu.com",
+    "mathoverflow.net",
+];
 
 pub fn parse_conf() -> Result<Conf, String> {
     if let Ok(env_url) = std::env::var("MEBBYPASS_TUNNEL_URL") {
         if !env_url.trim().is_empty() {
             let ep = parse_endpoint(&env_url, "")?;
-            return Ok(Conf { endpoints: vec![ep], token: String::new(), all: true });
+            return Ok(Conf {
+                endpoints: vec![ep],
+                token: String::new(),
+                all: true,
+                fetch_hosts: DEFAULT_FETCH_HOSTS.iter().map(|s| s.to_string()).collect(),
+            });
         }
     }
     let path = util::state_dir().join("tunnel.json");
@@ -72,6 +89,19 @@ pub fn parse_conf() -> Result<Conf, String> {
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("tunnel.json: {e}"))?;
     let token = v.get("token").and_then(|t| t.as_str()).unwrap_or("").to_string();
     let all = v.get("all").and_then(|a| a.as_bool()).unwrap_or(true);
+    let mut fetch_hosts: Vec<String> = Vec::new();
+    if let Some(arr) = v.get("fetch_hosts").and_then(|f| f.as_array()) {
+        for h in arr {
+            if let Some(s) = h.as_str() {
+                if !s.trim().is_empty() {
+                    fetch_hosts.push(s.trim().to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    if fetch_hosts.is_empty() {
+        fetch_hosts = DEFAULT_FETCH_HOSTS.iter().map(|s| s.to_string()).collect();
+    }
     let mut urls: Vec<String> = Vec::new();
     if let Some(arr) = v.get("urls").and_then(|u| u.as_array()) {
         for u in arr {
@@ -99,7 +129,7 @@ pub fn parse_conf() -> Result<Conf, String> {
     if endpoints.is_empty() {
         return Err("tünel adresi geçersiz".into());
     }
-    Ok(Conf { endpoints, token, all })
+    Ok(Conf { endpoints, token, all, fetch_hosts })
 }
 
 fn parse_endpoint(url: &str, top_token: &str) -> Result<Endpoint, String> {
@@ -142,6 +172,15 @@ pub fn available() -> bool {
 
 pub fn all_enabled() -> bool {
     parse_conf().map(|c| c.all).unwrap_or(false)
+}
+
+/// Bu host fetch kipiyle mi aktarılmalı (yapılandırmadaki liste)?
+pub fn fetch_host(host: &str) -> bool {
+    let hl = host.to_ascii_lowercase();
+    let Ok(c) = parse_conf() else { return false };
+    c.fetch_hosts
+        .iter()
+        .any(|e| hl == *e || hl.ends_with(&format!(".{e}")))
 }
 
 // ------------------------------------------------------------ ChaCha20 (RFC 8439)
@@ -376,12 +415,15 @@ async fn ws_connect_ep(ep: &Endpoint, token: &str) -> Result<Arc<Channel>, Strin
         Ok(Err(e)) => return Err(format!("tünel TCP: {e}")),
         Err(_) => return Err("tünel TCP zaman aşımı".into()),
     };
-    let _ = tcp.set_nodelay(true);
     let stream: BoxStream = if ep.secure {
+        // Dış TLS ClientHello'su parçalı gitsin diye Nagle açık bırakılır;
+        // el sıkışma bitince hız için TCP_NODELAY açılır.
         let fs = FragStream::new(tcp, 8, 4096);
         let tls_s = tls::tls_on_stream(fs, &ep.host, true, &["http/1.1"], CONNECT_TIMEOUT).await?;
+        let _ = tls_s.get_ref().0.get_ref().set_nodelay(true);
         Box::new(tls_s)
     } else {
+        let _ = tcp.set_nodelay(true);
         Box::new(tcp)
     };
     let url = format!("ws://{}:{}{}", ep.host, ep.port, ep.path);
@@ -484,7 +526,10 @@ async fn new_channel() -> Result<Arc<Channel>, String> {
     for ep in &conf.endpoints {
         match ws_connect_ep(ep, &conf.token).await {
             Ok(ch) => return Ok(ch),
-            Err(e) => last = e,
+            Err(e) => {
+                util::log(&format!("tünel uç hatası ({}): {e}", ep.host));
+                last = e;
+            }
         }
     }
     Err(format!("tünel açılamadı: {last}"))

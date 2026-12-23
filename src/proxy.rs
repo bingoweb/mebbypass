@@ -218,7 +218,7 @@ async fn handle_connect(mut client: TcpStream, target: String, chunk: usize) {
 
     // Gizlilik kipi: tüm HTTPS şifreli tünelden geçer.
     if port == 443 && tunnel::available() && tunnel::all_enabled() && !host.ends_with(".workers.dev") {
-        let is_cf = ips.iter().any(|ip| tunnel::is_cloudflare_ip(*ip));
+        let is_cf = ips.iter().any(|ip| tunnel::is_cloudflare_ip(*ip)) || tunnel::fetch_host(&host);
         if is_cf {
             util::log(&format!(
                 "fetch kipi: {host}:{port} Cloudflare adresinde; Worker fetch() üzerinden aktarılıyor"
@@ -263,16 +263,19 @@ async fn handle_connect(mut client: TcpStream, target: String, chunk: usize) {
             return;
         }
         if karar.blocked && tunnel::available() {
-            if let Ok(h) = tunnel::open_tunnel(&host, port).await {
-                util::log(&format!("tünel: {host}:{port} (ön yüz SNI yok) aktarılıyor"));
-                if client
-                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    .await
-                    .is_ok()
-                {
-                    tunnel::bridge(client, h).await;
+            match tunnel::open_tunnel(&host, port).await {
+                Ok(h) => {
+                    util::log(&format!("tünel: {host}:{port} (ön yüz SNI yok) aktarılıyor"));
+                    if client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_ok()
+                    {
+                        tunnel::bridge(client, h).await;
+                    }
+                    return;
                 }
-                return;
+                Err(e) => util::log(&format!("tünel açılamadı ({host}:{port}): {e}")),
             }
         }
     }
@@ -302,7 +305,6 @@ async fn handle_connect(mut client: TcpStream, target: String, chunk: usize) {
         write_and_close(&mut client, b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
         return;
     };
-    let _ = upstream.set_nodelay(true);
     let ip = used_ip.unwrap();
     util::log(&format!("CONNECT {host}:{port} -> ip {ip}"));
     if client
@@ -412,7 +414,6 @@ pub async fn send_fragmented(stream: &mut TcpStream, data: &[u8], chunk: usize) 
             if stream.write_all(part).await.is_err() {
                 return;
             }
-            tokio::time::sleep(Duration::from_micros(150)).await;
         }
     }
 }
