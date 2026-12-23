@@ -1,20 +1,26 @@
-// mebbypass-edge: şifreli WebSocket tünel işçisi.
+// mebbypass-edge v3: şifreli, çoklu akışlı WebSocket tünel işçisi.
 //
-// Okul ağı geçidi workers.dev bağlantılarını da TLS çözerek inceleyebiliyor;
-// bu yüzden hedef adres ve aktarılan baytlar paylaşılan anahtardan (TUNNEL_TOKEN)
-// türetilen ChaCha20 akış şifresiyle şifrelenir. Araya giren cihaz yalnızca
-// /tunnel adresine giden opak bir WebSocket görür.
+// Okul ağı geçidi workers.dev bağlantılarını da TLS çözerek inceleyebildiği
+// için yük, paylaşılan anahtardan (TUNNEL_TOKEN) türetilen ChaCha20 akış
+// şifresiyle şifrelenir. Hız için tek WebSocket kanalı üzerinden çok sayıda
+// TCP akışı çoğullanır (her hedef için yeni el sıkışma yapılmaz).
 //
 // Protokol (tüm çerçeveler ikili):
 //   1) istemci -> işçi: 12 bayt rastgele nonce (şifresiz)
-//   2) istemci -> işçi: ChaCha20(key, nonce) ile şifreli JSON {"host","port"}
-//   3) iki yön: ChaCha20 akışı ile şifreli ham TCP baytları
-//      (işçi -> istemci yönünde nonce'un son baytı 0xFF ile XOR'lanır)
+//   2) sonrası: ChaCha20(key, nonce) ile şifreli akış; işçi -> istemci
+//      yönünde nonce'un son baytı 0xFF ile XOR'lanır. Her WS çerçevesi
+//      [2 bayt dolgu boyu][rastgele dolgu][şifreli parça] biçimindedir.
+//   3) Şifreli akışın içi paket dizisidir: [tür 1B][sid 2B][uzunluk 4B][yük]
+//      tür 1 OPEN (yük: {"host","port"}), tür 2 DATA (ham bayt), tür 3 CLOSE
 // Anahtar = SHA-256("mebbypass-tunnel-v2:" + TUNNEL_TOKEN)
 
 import { connect } from "cloudflare:sockets";
 
 const MASK = 0xffffffff;
+const T_OPEN = 1;
+const T_DATA = 2;
+const T_CLOSE = 3;
+const MAX_STREAMS = 256;
 
 function text(body, status = 200) {
   return new Response(body, {
@@ -93,6 +99,14 @@ async function toBytes(data) {
   return new Uint8Array(await data.arrayBuffer());
 }
 
+function concatBytes(a, b) {
+  if (!a.length) return b;
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -111,81 +125,135 @@ export default {
     server.accept();
 
     const keyBytes = await deriveKey(env.TUNNEL_TOKEN || "");
-    let phase = 0;              // 0: nonce, 1: hedef, 2: aktarım
+    let ready = false;
     let dec = null;
     let enc = null;
-    let socket = null;
-    let writer = null;
+    let rx = new Uint8Array(0);
     let closed = false;
+    const streams = new Map();     // sid -> {socket, writer, closed}
     let chain = Promise.resolve();
 
     const closeAll = () => {
       if (closed) return;
       closed = true;
-      try { if (writer) writer.abort(); } catch (e) {}
-      try { if (socket) socket.close(); } catch (e) {}
+      for (const st of streams.values()) {
+        try { if (st.writer) st.writer.abort(); } catch (e) {}
+        try { st.socket.close(); } catch (e) {}
+      }
+      streams.clear();
       try { server.close(); } catch (e) {}
     };
 
-    const startPump = () => {
+    const sendPacket = (ptype, sid, payload) => {
+      if (closed || !ready) return;
+      const packet = new Uint8Array(7 + payload.length);
+      packet[0] = ptype;
+      packet[1] = (sid >> 8) & 0xff;
+      packet[2] = sid & 0xff;
+      packet[3] = (payload.length >>> 24) & 0xff;
+      packet[4] = (payload.length >>> 16) & 0xff;
+      packet[5] = (payload.length >>> 8) & 0xff;
+      packet[6] = payload.length & 0xff;
+      packet.set(payload, 7);
+      const ct = enc.xor(packet);
+      const padLen = crypto.getRandomValues(new Uint8Array(1))[0];
+      const frame = new Uint8Array(2 + padLen + ct.length);
+      frame[0] = padLen >> 8;
+      frame[1] = padLen & 0xff;
+      if (padLen) crypto.getRandomValues(frame.subarray(2, 2 + padLen));
+      frame.set(ct, 2 + padLen);
+      try { server.send(frame); } catch (e) { closeAll(); }
+    };
+
+    const closeStream = (sid) => {
+      const st = streams.get(sid);
+      if (st) {
+        st.closed = true;
+        streams.delete(sid);
+        try { if (st.writer) st.writer.abort(); } catch (e) {}
+        try { st.socket.close(); } catch (e) {}
+      }
+      sendPacket(T_CLOSE, sid, new Uint8Array(0));
+    };
+
+    const openStream = (sid, host, port) => {
+      if (streams.size >= MAX_STREAMS) { sendPacket(T_CLOSE, sid, new Uint8Array(0)); return; }
+      if (!host || !/^[A-Za-z0-9._:-]+$/.test(host) || !(port >= 1 && port <= 65535)) {
+        sendPacket(T_CLOSE, sid, new Uint8Array(0));
+        return;
+      }
+      let socket;
+      let writer;
+      try {
+        socket = connect({ hostname: host, port });
+        writer = socket.writable.getWriter();
+      } catch (e) {
+        sendPacket(T_CLOSE, sid, new Uint8Array(0));
+        return;
+      }
+      const st = { socket, writer, closed: false };
+      streams.set(sid, st);
       (async () => {
         const reader = socket.readable.getReader();
         try {
-          while (!closed) {
+          while (!st.closed && !closed) {
             const { value, done } = await reader.read();
             if (done) break;
-            if (value && value.byteLength) {
-              const ct = enc.xor(value);
-              const padLen = crypto.getRandomValues(new Uint8Array(1))[0];
-              const frame = new Uint8Array(2 + padLen + ct.length);
-              frame[0] = padLen >> 8;
-              frame[1] = padLen & 0xff;
-              if (padLen) crypto.getRandomValues(frame.subarray(2, 2 + padLen));
-              frame.set(ct, 2 + padLen);
-              server.send(frame);
-            }
+            if (value && value.byteLength) sendPacket(T_DATA, sid, value);
           }
         } catch (e) {}
-        try { server.close(1000, "done"); } catch (e) {}
-        closeAll();
+        if (!st.closed) closeStream(sid);
       })();
     };
 
+    const handlePacket = async (ptype, sid, payload) => {
+      if (ptype === T_OPEN) {
+        const target = JSON.parse(new TextDecoder().decode(payload));
+        openStream(sid, String(target.host || "").trim(), parseInt(target.port, 10));
+      } else if (ptype === T_DATA) {
+        const st = streams.get(sid);
+        if (st && payload.length) {
+          try { await st.writer.write(payload); } catch (e) { closeStream(sid); }
+        }
+      } else if (ptype === T_CLOSE) {
+        const st = streams.get(sid);
+        if (st) {
+          st.closed = true;
+          streams.delete(sid);
+          try { if (st.writer) st.writer.abort(); } catch (e) {}
+          try { st.socket.close(); } catch (e) {}
+        }
+      }
+    };
+
     server.addEventListener("message", (event) => {
-      // Mesajlar sırayla işlenir (şifre akışı sıralı olmalı).
       chain = chain.then(async () => {
-        if (closed && phase !== 0) return;
+        if (closed && ready) return;
         try {
           const bytes = await toBytes(event.data);
-          if (phase === 0) {
+          if (!ready) {
             if (bytes.length !== 12) { closeAll(); return; }
             const snonce = new Uint8Array(bytes);
             snonce[11] ^= 0xff;
             dec = new Stream(keyBytes, bytes);
             enc = new Stream(keyBytes, snonce);
-            phase = 1;
+            ready = true;
             return;
           }
           if (bytes.length < 2) { closeAll(); return; }
           const padLen = (bytes[0] << 8) | bytes[1];
           if (2 + padLen > bytes.length) { closeAll(); return; }
-          const plain = dec.xor(bytes.subarray(2 + padLen));
-          if (phase === 1) {
-            const target = JSON.parse(new TextDecoder().decode(plain));
-            const host = String(target.host || "").trim();
-            const port = parseInt(target.port, 10);
-            if (!host || !/^[A-Za-z0-9._:-]+$/.test(host) ||
-                !(port >= 1 && port <= 65535)) {
-              closeAll();
-              return;
-            }
-            socket = connect({ hostname: host, port });
-            writer = socket.writable.getWriter();
-            phase = 2;
-            startPump();
-            return;
+          const ct = bytes.subarray(2 + padLen);
+          if (ct.length) rx = concatBytes(rx, dec.xor(ct));
+          while (rx.length >= 7) {
+            const ptype = rx[0];
+            const sid = (rx[1] << 8) | rx[2];
+            const len = ((rx[3] << 24) | (rx[4] << 16) | (rx[5] << 8) | rx[6]) >>> 0;
+            if (rx.length < 7 + len) break;
+            const payload = rx.slice(7, 7 + len);
+            rx = rx.subarray(7 + len);
+            await handlePacket(ptype, sid, payload);
           }
-          if (phase === 2 && plain.length) await writer.write(plain);
         } catch (e) {
           closeAll();
         }

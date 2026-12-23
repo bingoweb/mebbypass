@@ -2,7 +2,7 @@
 
 # 🛰️ mebbypass
 
-[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.4.0-blue)](#)
+[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.5.0-blue)](#)
 [![python](https://img.shields.io/badge/Python-3.9%2B-informational?logo=python&logoColor=white)](https://www.python.org)
 [![platform](https://img.shields.io/badge/platform-Pardus%20ETAP%2023%20%7C%20Debian%2012-green)](#)
 [![arayüz](https://img.shields.io/badge/aray%C3%BCz-GTK3-purple)](#)
@@ -286,6 +286,24 @@ gsettings yedeği: `~/.mebbypass/gsettings-yedek.json`
   gibi görünür, şifreleme standart TLS'dir.
 
 ## 🗒️ Sürüm notları
+
+**0.5.0 — hızlı ve çoklu akışlı tünel (hız düzeltmeleri)**
+
+- Tünel protokolü v3: tek şifreli WebSocket kanalı üzerinden çok sayıda
+  TCP akışı çoğullanır (OPEN/DATA/CLOSE paketleri, sid ile). Her hedef
+  bağlantı için yeni TLS/WebSocket el sıkışması yapılmaz; sayfa yükleme
+  gecikmesi belirgin düşer. Kanal havuzu 4 kanal, kanal başına 96 akış.
+- ChaCha20 artık sistemdeki OpenSSL/libcrypto (`EVP_chacha20`, ctypes)
+  ile C hızında çalışır (~1 MB/s → ~1 GB/s); kütüphane yoksa saf Python
+  uygulamasına düşer. WebSocket maskeleme de bayt-bayt döngüden
+  kurtarıldı.
+- DoH sorguları aynı kanal havuzunu kullanır; art arda gelen sorgular
+  için yeni el sıkışma yapılmaz.
+- Bilinen sınır: Cloudflare Workers `connect()` kendi ağ geçidindeki
+  (Cloudflare arkasındaki) sitelere bağlanamıyor (ör. discord.com,
+  stackoverflow.com, example.com); bu siteler için Cloudflare dışı bir
+  tünel ucu gerekir.
+- Sürüm 0.5.0.
 
 **0.4.0 — şifreli tünel ve gizlilik kipi (MEB paket takibine karşı)**
 

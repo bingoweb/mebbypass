@@ -1,16 +1,25 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""mebbypass şifreli tünel istemcisi: engelli siteleri ve (gizlilik kipi
-açıksa) tüm HTTPS/HTTP trafiğini izinli bir Cloudflare Worker ucu
-(``mebbypass-edge``) üzerinden WebSocket ile aktarır.
+"""mebbypass şifreli tünel istemcisi (v3, çoklu akış).
 
-Okul ağı geçidi TLS'yi kendisi sonlandırıp (MEB-CERT-DSL) HTTP Host
-başlığına bakıyor; ``workers.dev`` bağlantıları da araya girilerek
-çözülüyor. Bu yüzden tünel yükü paylaşılan anahtardan türetilen
-ChaCha20 akış şifresiyle şifrelenir: hedef alan adı ve bağlantı içeriği
-araya giren cihaza görünmez, yalnızca ``workers.dev`` adresine giden
-opak bir WebSocket görülür. TLS uçtan uca tarayıcı ile site arasında
-kalır (sertifika değişmez).
+Engelli siteleri ve gizlilik kipi açıksa tüm HTTPS trafiğini izinli bir
+Cloudflare Worker ucu (``mebbypass-edge``) üzerinden aktarır. Okul ağı
+geçidi ``workers.dev`` bağlantılarını da çözebildiği için yük, paylaşılan
+anahtardan türetilen ChaCha20 (RFC 8439) akış şifresiyle şifrelenir.
+
+Hız için tek WebSocket kanalı üzerinden çok sayıda TCP akışı çoğullanır
+(stream multiplexing): her hedef bağlantı için yeni TLS/WebSocket el
+sıkışması yapılmaz, yalnızca küçük bir OPEN paketi gider. Şifreleme
+libcrypto (OpenSSL EVP_chacha20, ctypes) varsa C hızında çalışır; yoksa
+saf Python uygulamasına düşer.
+
+Çerçeve yapısı (şifreli akışın içi):
+  [tür 1B][sid 2B][uzunluk 4B][yük]
+  tür 1 = OPEN  (yük: JSON {"host","port"})
+  tür 2 = DATA  (ham baytlar)
+  tür 3 = CLOSE
+Şifreli akış dışındaki her WebSocket ikili çerçevesine 0-255 bayt
+rastgele dolgu eklenir; dış TLS ClientHello 8 baytlık parçalarla gider.
 
 Yapılandırma: ``~/.mebbypass/tunnel.json`` ->
 ``{"url": "wss://.../tunnel", "token": "...", "all": true}``
@@ -21,20 +30,27 @@ Dosya yoksa tünel kapalıdır. Yalnızca Python standart kitaplığı kullanıl
 """
 
 import base64
+import ctypes
+import ctypes.util
 import hashlib
 import json
 import os
+import queue
 import socket
 import ssl
 import struct
 import threading
+import time
 import urllib.parse
 
 STATE_DIR = os.path.join(os.path.expanduser("~"), ".mebbypass")
 CONF_FILE = os.path.join(STATE_DIR, "tunnel.json")
 ENV_URL = "MEBBYPASS_TUNNEL_URL"
 BUF_SIZE = 65536
+STREAM_CHUNK = 32768
 CONNECT_TIMEOUT = 10.0
+MAX_CHANNELS = 4
+MAX_STREAMS_PER_CHANNEL = 96
 _MASK = 0xFFFFFFFF
 
 
@@ -139,6 +155,67 @@ def direction_nonce(nonce: bytes, server_to_client: bool) -> bytes:
     return nonce
 
 
+_EVP_LIB = None
+_EVP_TRIED = False
+
+
+def _load_evp():
+    """libcrypto (OpenSSL) kütüphanesini yüklemeyi dener; olmazsa None."""
+    global _EVP_LIB, _EVP_TRIED
+    if _EVP_TRIED:
+        return _EVP_LIB
+    _EVP_TRIED = True
+    try:
+        name = ctypes.util.find_library("crypto")
+        if not name:
+            return None
+        lib = ctypes.CDLL(name)
+        lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+        lib.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+        lib.EVP_chacha20.restype = ctypes.c_void_p
+        lib.EVP_EncryptInit_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                           ctypes.c_void_p, ctypes.c_char_p,
+                                           ctypes.c_char_p]
+        lib.EVP_EncryptUpdate.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
+                                          ctypes.POINTER(ctypes.c_int),
+                                          ctypes.c_char_p, ctypes.c_int]
+        _EVP_LIB = lib
+    except (OSError, AttributeError):
+        _EVP_LIB = None
+    return _EVP_LIB
+
+
+class _EVPChaCha20:
+    """OpenSSL EVP_chacha20 ile akış (IV = 4 bayt sayaç + 12 bayt nonce,
+    sayaç küçük-endian). Her akışın kendi EVP bağlamı vardır."""
+
+    def __init__(self, lib, key: bytes, nonce: bytes):
+        self.lib = lib
+        ctx = lib.EVP_CIPHER_CTX_new()
+        if not ctx:
+            raise OSError("EVP bağlamı ayrılamadı")
+        iv = struct.pack("<I", 0) + nonce
+        ok = lib.EVP_EncryptInit_ex(ctx, lib.EVP_chacha20(), None, key, iv)
+        if ok != 1:
+            lib.EVP_CIPHER_CTX_free(ctx)
+            raise OSError("EVP_chacha20 başlatılamadı")
+        self.ctx = ctx
+
+    def xor(self, data: bytes, size: int) -> bytes:
+        if not data:
+            return b""
+        out = ctypes.create_string_buffer(size)
+        outl = ctypes.c_int(0)
+        self.lib.EVP_EncryptUpdate(self.ctx, out, ctypes.byref(outl),
+                                   data, len(data))
+        return out.raw[:outl.value]
+
+    def free(self) -> None:
+        if self.ctx:
+            self.lib.EVP_CIPHER_CTX_free(self.ctx)
+            self.ctx = None
+
+
 class ChaCha20Stream:
     """Kesintisiz ChaCha20 akışı: art arda gelen parçaları tek sayaçla şifreler."""
 
@@ -147,10 +224,19 @@ class ChaCha20Stream:
         self.nonce = nonce
         self.counter = 0
         self.buf = b""
+        lib = _load_evp()
+        self._evp = None
+        if lib is not None:
+            try:
+                self._evp = _EVPChaCha20(lib, key, nonce)
+            except OSError:
+                self._evp = None
 
     def xor(self, data: bytes) -> bytes:
         if not data:
             return b""
+        if self._evp is not None:
+            return self._evp.xor(data, len(data))
         out = bytearray()
         pos = 0
         n = len(data)
@@ -166,6 +252,11 @@ class ChaCha20Stream:
                     ^ int.from_bytes(ks, "big")).to_bytes(take, "big")
             pos += take
         return bytes(out)
+
+    def close(self) -> None:
+        if self._evp is not None:
+            self._evp.free()
+            self._evp = None
 
 
 # ------------------------------------------------------------------ WebSocket
@@ -192,7 +283,10 @@ class WSConn:
             out += struct.pack(">Q", n)
         mask = os.urandom(4)
         out += mask
-        out += bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        xored = (int.from_bytes(payload, "big")
+                 ^ int.from_bytes((mask * (n // 4 + 1))[:n], "big")
+                 ).to_bytes(n, "big") if n else b""
+        out += xored
         return bytes(out)
 
     def send_binary(self, data: bytes) -> None:
@@ -234,8 +328,11 @@ class WSConn:
                 payload = self._read_exact(length) if length else b""
             except (EOFError, OSError, ssl.SSLError):
                 return b""
-            if mask:
-                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+            if mask and payload:
+                n = len(payload)
+                payload = (int.from_bytes(payload, "big")
+                           ^ int.from_bytes((mask * (n // 4 + 1))[:n], "big")
+                           ).to_bytes(n, "big")
             if opcode in (0x0, 0x2):
                 if payload:
                     return payload
@@ -255,43 +352,6 @@ class WSConn:
             self.sock.close()
         except OSError:
             pass
-
-
-class CryptedWS:
-    """WSConn sarmalayıcısı: giden/gelen ikili çerçeveleri ChaCha20 ile
-    şifreler/çözer (yön başına ayrı anahtar akışı). Her çerçevenin başına
-    0-255 baytlık rastgele dolgu eklenir; araya giren cihaz kesin boyutları
-    ve içerik türünü çıkaramasın diye çerçeve uzunlukları da örtülür."""
-
-    def __init__(self, ws: WSConn, key: bytes, nonce: bytes):
-        self.ws = ws
-        self._enc = ChaCha20Stream(key, direction_nonce(nonce, False))
-        self._dec = ChaCha20Stream(key, direction_nonce(nonce, True))
-        self._recv_lock = threading.Lock()
-
-    def send_binary(self, data: bytes) -> None:
-        ct = self._enc.xor(data)
-        pad = os.urandom(1 + (os.urandom(1)[0] % 255))
-        self.ws.send_binary(struct.pack(">H", len(pad)) + pad + ct)
-
-    def recv(self) -> bytes:
-        with self._recv_lock:
-            while True:
-                frame = self.ws.recv()
-                if not frame:
-                    return b""
-                if len(frame) < 2:
-                    continue
-                pad_len = struct.unpack(">H", frame[:2])[0]
-                if 2 + pad_len > len(frame):
-                    return b""
-                ct = frame[2 + pad_len:]
-                if ct:
-                    return self._dec.xor(ct)
-        # not: boş şifreli çerçeve dolgudan ibarettir, sonraki çerçeve beklenir
-
-    def close(self) -> None:
-        self.ws.close()
 
 
 def _send_frag(raw: socket.socket, data: bytes, chunk: int) -> None:
@@ -375,8 +435,8 @@ class _TLSSock:
             pass
 
 
-def open_tunnel(target_host: str, target_port: int):
-    """Hedef için işçi üzerinden şifreli tünel açar; CryptedWS döndürür."""
+def _ws_connect():
+    """Worker'a WebSocket bağlantısı açar (dolgu sonrası şifreli akış kurulur)."""
     host, port, path, secure, token, _all = _parse_conf()
     raw = socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
     if not secure:
@@ -420,24 +480,196 @@ def open_tunnel(target_host: str, target_port: int):
     sock.settimeout(None)
     ws = WSConn(sock, rest)
     nonce = os.urandom(12)
-    ws.send_binary(nonce)                      # düz nonce (hedef gizli kalır)
-    cws = CryptedWS(ws, tunnel_key(token), nonce)
-    cws.send_binary(json.dumps(
-        {"host": target_host, "port": int(target_port)}).encode("utf-8"))
-    return cws
+    ws.send_binary(nonce)                      # düz nonce
+    key_b = tunnel_key(token)
+    return ws, ChaCha20Stream(key_b, direction_nonce(nonce, False)), \
+        ChaCha20Stream(key_b, direction_nonce(nonce, True))
+
+
+_T_OPEN, _T_DATA, _T_CLOSE = 1, 2, 3
+
+
+class _Handle:
+    """Tek TCP akışı: kanal üzerinden OPEN/DATA/CLOSE paketleri."""
+
+    def __init__(self, channel, sid: int):
+        self.channel = channel
+        self.sid = sid
+        self.q = queue.Queue()
+        self._closed = False
+
+    def send_binary(self, data: bytes) -> None:
+        self.send(data)
+
+    def send(self, data: bytes) -> None:
+        if self._closed or not data:
+            return
+        for i in range(0, len(data), STREAM_CHUNK):
+            self.channel.send_packet(_T_DATA, self.sid, data[i:i + STREAM_CHUNK])
+
+    def sendall(self, data: bytes) -> None:
+        self.send(data)
+
+    def recv(self, timeout=None) -> bytes:
+        try:
+            item = self.q.get(timeout=timeout)
+        except queue.Empty:
+            raise OSError("tünel akışı zaman aşımı")
+        return item if item is not None else b""
+
+    def settimeout(self, _t) -> None:
+        pass
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.channel.send_packet(_T_CLOSE, self.sid, b"")
+        except OSError:
+            pass
+        self.channel.remove(self.sid)
+
+
+class _Channel:
+    """Bir WebSocket kanalı: şifreli akış + çoğullanmış akışlar."""
+
+    def __init__(self):
+        self.ws, self._enc, self._dec = _ws_connect()
+        self._send_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self._streams = {}
+        self._next_sid = 1
+        self.dead = False
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._streams)
+
+    def send_packet(self, ptype: int, sid: int, payload: bytes) -> None:
+        packet = struct.pack(">BHI", ptype, sid, len(payload)) + payload
+        with self._send_lock:
+            if self.dead:
+                raise OSError("tünel kanalı kapalı")
+            ct = self._enc.xor(packet)
+            pad = os.urandom(1 + (os.urandom(1)[0] % 255))
+            self.ws.send_binary(struct.pack(">H", len(pad)) + pad + ct)
+
+    def open(self, host: str, port: int) -> _Handle:
+        with self._lock:
+            sid = self._next_sid
+            self._next_sid = (sid % 65535) + 1
+            h = _Handle(self, sid)
+            self._streams[sid] = h
+        self.send_packet(_T_OPEN, sid, json.dumps(
+            {"host": host, "port": int(port)}).encode("utf-8"))
+        return h
+
+    def remove(self, sid: int) -> None:
+        with self._lock:
+            self._streams.pop(sid, None)
+
+    def _fail_all(self) -> None:
+        self.dead = True
+        with self._lock:
+            items = list(self._streams.values())
+            self._streams.clear()
+        for h in items:
+            h._closed = True
+            h.q.put(None)
+
+    def _read_loop(self) -> None:
+        rx = bytearray()
+        try:
+            while True:
+                frame = self.ws.recv()
+                if not frame:
+                    break
+                if len(frame) < 2:
+                    continue
+                pad_len = struct.unpack(">H", frame[:2])[0]
+                if 2 + pad_len > len(frame):
+                    break
+                ct = frame[2 + pad_len:]
+                if ct:
+                    rx.extend(self._dec.xor(ct))
+                while len(rx) >= 7:
+                    ptype, sid, ln = struct.unpack(">BHI", rx[:7])
+                    if len(rx) < 7 + ln:
+                        break
+                    payload = bytes(rx[7:7 + ln])
+                    del rx[:7 + ln]
+                    with self._lock:
+                        h = self._streams.get(sid)
+                    if h is None:
+                        continue
+                    if ptype == _T_DATA:
+                        if payload:
+                            h.q.put(payload)
+                    elif ptype == _T_CLOSE:
+                        h._closed = True
+                        h.q.put(None)
+                        self.remove(sid)
+        except (OSError, ssl.SSLError):
+            pass
+        finally:
+            self._fail_all()
+            try:
+                self.ws.close()
+            except OSError:
+                pass
+
+
+_pool_lock = threading.Lock()
+_pool = []
+
+
+def _pick_channel() -> _Channel:
+    """Canlı kanallardan en az akışlı olanı seç; hepsi doluysa yeni aç."""
+    with _pool_lock:
+        _pool[:] = [c for c in _pool if not c.dead]
+        best = None
+        for c in _pool:
+            n = c.count()
+            if n < MAX_STREAMS_PER_CHANNEL and (best is None
+                                                or n < best.count()):
+                best = c
+        if best is not None:
+            return best
+        if len(_pool) >= MAX_CHANNELS:
+            # Hepsi dolu: en az akışlıyı yine kullan.
+            best = min(_pool, key=lambda c: c.count())
+            return best
+    ch = _Channel()
+    with _pool_lock:
+        _pool.append(ch)
+    return ch
+
+
+def open_tunnel(target_host: str, target_port: int) -> _Handle:
+    """Hedef için tünel akışı açar (kanal gerekirse bir kez el sıkışır)."""
+    last = None
+    for _ in range(2):
+        try:
+            ch = _pick_channel()
+            return ch.open(target_host, target_port)
+        except (OSError, ssl.SSLError) as e:
+            last = e
+    raise OSError("tünel açılamadı: %s" % last)
 
 
 class TLSSocket:
-    """CryptedWS üzerinde TLS (MemoryBIO); DoH gibi iç istemciler için."""
+    """Tünel akışı üzerinde TLS (MemoryBIO); DoH gibi iç istemciler için."""
 
-    def __init__(self, ws: CryptedWS, server_hostname: str,
-                 timeout: float = 10.0):
+    def __init__(self, ws, server_hostname: str, timeout: float = 10.0):
         self.ws = ws
         self.inc = ssl.MemoryBIO()
         self.out = ssl.MemoryBIO()
         ctx = ssl.create_default_context()
         self.obj = ctx.wrap_bio(self.inc, self.out, server_hostname=server_hostname)
-        self.ws.ws.sock.settimeout(timeout)
+        self.timeout = timeout
         self._flush()
         while True:
             try:
@@ -445,7 +677,7 @@ class TLSSocket:
                 break
             except ssl.SSLWantReadError:
                 self._flush()
-                data = ws.recv()
+                data = ws.recv(timeout)
                 if not data:
                     raise OSError("tünel TLS: bağlantı kapandı")
                 self.inc.write(data)
@@ -469,7 +701,7 @@ class TLSSocket:
             try:
                 return self.obj.read(size)
             except ssl.SSLWantReadError:
-                data = self.ws.recv()
+                data = self.ws.recv(self.timeout)
                 if not data:
                     return b""
                 self.inc.write(data)
@@ -503,8 +735,8 @@ def https_request(ip: str, sni: str, request: bytes,
         ws.close()
 
 
-def bridge(client, ws: CryptedWS, initial: bytes = b"") -> None:
-    """Tarayıcı soketi ile tünel arasında çift yönlü ham aktarım."""
+def bridge(client, ws, initial: bytes = b"") -> None:
+    """Tarayıcı soketi ile tünel akışı arasında çift yönlü ham aktarım."""
     if initial:
         try:
             ws.send_binary(initial)
