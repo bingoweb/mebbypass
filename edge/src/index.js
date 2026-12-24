@@ -20,6 +20,9 @@ const MASK = 0xffffffff;
 const T_OPEN = 1;
 const T_DATA = 2;
 const T_CLOSE = 3;
+// v5: hedef TCP bağlantısı kurulunca OPENOK, kurulamayınca OPENFAIL gider.
+const T_OPENOK = 7;
+const T_OPENFAIL = 8;
 const MAX_STREAMS = 256;
 // v4: Cloudflare'de barındırılan engelli siteler için Worker fetch() kipi.
 const T_FETCH = 4;
@@ -241,10 +244,16 @@ export default {
       }
     };
 
+    const openFail = (sid, why) => {
+      streams.delete(sid);
+      sendPacket(T_OPENFAIL, sid, new TextEncoder().encode(String(why || "baglanti kurulamadi")));
+      sendPacket(T_CLOSE, sid, new Uint8Array(0));
+    };
+
     const openStream = (sid, host, port) => {
-      if (streams.size >= MAX_STREAMS) { sendPacket(T_CLOSE, sid, new Uint8Array(0)); return; }
+      if (streams.size >= MAX_STREAMS) { openFail(sid, "cok fazla akis"); return; }
       if (!host || !/^[A-Za-z0-9._:-]+$/.test(host) || !(port >= 1 && port <= 65535)) {
-        sendPacket(T_CLOSE, sid, new Uint8Array(0));
+        openFail(sid, "hedef gecersiz");
         return;
       }
       let socket;
@@ -253,13 +262,32 @@ export default {
         socket = connect({ hostname: host, port });
         writer = socket.writable.getWriter();
       } catch (e) {
-        sendPacket(T_CLOSE, sid, new Uint8Array(0));
+        openFail(sid, e && e.message);
         return;
       }
-      const st = { socket, writer, closed: false };
+      const st = { socket, writer, closed: false, open: false, pendingData: [] };
       streams.set(sid, st);
       (async () => {
+        try {
+          await socket.opened;
+        } catch (e) {
+          if (st.closed || closed) { try { socket.close(); } catch (x) {} return; }
+          openFail(sid, e && e.message);
+          try { writer.abort(); } catch (x) {}
+          try { socket.close(); } catch (x) {}
+          return;
+        }
+        if (st.closed || closed) return;
+        st.open = true;
+        sendPacket(T_OPENOK, sid, new Uint8Array(0));
+        const queued = st.pendingData;
+        st.pendingData = [];
+        for (const p of queued) {
+          if (st.closed || closed) break;
+          try { await writer.write(p); } catch (e) { closeStream(sid); return; }
+        }
         const reader = socket.readable.getReader();
+        st.reader = reader;
         try {
           while (!st.closed && !closed) {
             const { value, done } = await reader.read();
@@ -303,6 +331,10 @@ export default {
         const st = streams.get(sid);
         if (st && payload.length) {
           if (st.fetch) return;
+          if (!st.open) {
+            if (st.pendingData.length < 256) st.pendingData.push(payload);
+            return;
+          }
           try { await st.writer.write(payload); } catch (e) { closeStream(sid); }
         }
       } else if (ptype === T_CLOSE) {

@@ -5,14 +5,16 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Command;
 use std::sync::{Arc, LazyLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use sha1::{Digest, Sha1};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
@@ -555,7 +557,10 @@ where
     let _ = tokio::io::copy_bidirectional(&mut a.stream, &mut b.stream).await;
 }
 
-async fn accept_client(client: TcpStream, host: &str) -> Option<HttpConn<TlsStream<TcpStream>>> {
+async fn accept_client<S>(client: S, host: &str) -> Option<HttpConn<TlsStream<S>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let ctx = match server_context(host).await {
         Ok(c) => c,
         Err(e) => {
@@ -809,7 +814,59 @@ const FETCH_DROP_REQ_HEADERS: &[&str] = &[
 /// Cloudflare'de barındırılan engelli siteler için: tarayıcı TLS'ini yerel
 /// sertifikayla sonlandırır, isteği şifreli tünelden Worker'ın fetch() kipine
 /// iletir (Worker "cloudflare:sockets" ile Cloudflare IP'lerine bağlanamaz).
-pub async fn serve_fetch(client: TcpStream, host: &str) {
+/// Başına önceden okunmuş baytlar eklenmiş akış (tünel denemesi başarısız
+/// olunca tarayıcının ClientHello'su kaybolmadan yerel TLS'e verilir).
+pub struct PrefixedStream<S> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: S,
+}
+
+impl<S> PrefixedStream<S> {
+    pub fn new(prefix: Vec<u8>, inner: S) -> Self {
+        Self { prefix, pos: 0, inner }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let remain = self.prefix.len() - self.pos;
+            let n = remain.min(buf.remaining());
+            let start = self.pos;
+            let data = self.prefix[start..start + n].to_vec();
+            buf.put_slice(&data);
+            self.pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+pub async fn serve_fetch<S>(client: S, host: &str)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let Some(mut ctls) = accept_client(client, host).await else { return };
     loop {
         let head = match ctls.read_until(b"\r\n\r\n", 65536).await {

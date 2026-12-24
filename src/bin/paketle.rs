@@ -127,6 +127,9 @@ fn main() {
     let data_dirs = [
         "usr",
         "usr/bin",
+        "usr/lib",
+        "usr/lib/systemd",
+        "usr/lib/systemd/system",
         "usr/share",
         "usr/share/applications",
         "usr/share/icons",
@@ -140,6 +143,11 @@ fn main() {
     files.push(Entry::File("usr/bin/mebbypass", bin_data, 0o755));
     files.push(Entry::Symlink("usr/bin/mebbypass-gui", "mebbypass"));
     files.push(Entry::Symlink("usr/bin/mebbypass-dur", "mebbypass"));
+    files.push(Entry::File(
+        "usr/lib/systemd/system/mebbypass-guncelle.service",
+        read_lf(&pack.join("mebbypass-guncelle.service")),
+        0o644,
+    ));
     files.push(Entry::File(
         "usr/share/applications/mebbypass.desktop",
         read_lf(&pack.join("mebbypass.desktop")),

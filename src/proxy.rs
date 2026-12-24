@@ -189,6 +189,30 @@ pub async fn handle_client(mut client: TcpStream, chunk: usize) {
     }
 }
 
+/// Tarayıcının ilk TLS kaydını (ClientHello) 5 sn içinde okur.
+async fn read_first_tls_record(client: &mut TcpStream) -> Vec<u8> {
+    let mut first_flight: Vec<u8> = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut buf = vec![0u8; util::BUF_SIZE];
+        loop {
+            match client.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    first_flight.extend_from_slice(&buf[..n]);
+                    if first_flight.len() >= 5 && first_flight[0] == 0x16 {
+                        let rec_len = u16::from_be_bytes([first_flight[3], first_flight[4]]) as usize;
+                        if first_flight.len() >= 5 + rec_len {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    first_flight
+}
+
 async fn write_and_close(client: &mut TcpStream, resp: &[u8]) {
     let _ = client.write_all(resp).await;
     let _ = client.shutdown().await;
@@ -216,9 +240,12 @@ async fn handle_connect(mut client: TcpStream, target: String, chunk: usize) {
         return;
     }
 
-    // Gizlilik kipi: tüm HTTPS şifreli tünelden geçer.
+    // Gizlilik kipi: tüm HTTPS şifreli tünelden geçer. Cloudflare adresleri
+    // doğrudan fetch kipine gider; diğerlerinde ham tünel denenir, Worker
+    // hedefe bağlanamazsa (OpenFail ya da ilk veri gelmezse) otomatik olarak
+    // fetch kipine geçilir. Site başına liste tutulmaz.
     if port == 443 && tunnel::available() && tunnel::all_enabled() && !host.ends_with(".workers.dev") {
-        let is_cf = ips.iter().any(|ip| tunnel::is_cloudflare_ip(*ip)) || tunnel::fetch_host(&host);
+        let is_cf = ips.iter().any(|ip| tunnel::is_cloudflare_ip(*ip));
         if is_cf {
             util::log(&format!(
                 "fetch kipi: {host}:{port} Cloudflare adresinde; Worker fetch() üzerinden aktarılıyor"
@@ -233,18 +260,58 @@ async fn handle_connect(mut client: TcpStream, target: String, chunk: usize) {
             return;
         }
         match tunnel::open_tunnel(&host, port).await {
-            Ok(h) => {
+            Ok(mut handle) => {
                 util::log(&format!("tünel: {host}:{port} işçi üzerinden aktarılıyor"));
+                if client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let first_flight = read_first_tls_record(&mut client).await;
+                if first_flight.is_empty() {
+                    return;
+                }
+                if handle.send(&first_flight).await.is_err() {
+                    util::log(&format!(
+                        "tünel hedefe yazılamadı ({host}); otomatik fetch kipine geçiliyor"
+                    ));
+                    fronting::serve_fetch(fronting::PrefixedStream::new(first_flight, client), &host)
+                        .await;
+                    return;
+                }
+                match handle.recv(Some(Duration::from_secs(8))).await {
+                    Ok(data) if !data.is_empty() => {
+                        tunnel::bridge_with_first(client, handle, &data).await;
+                    }
+                    _ => {
+                        util::log(&format!(
+                            "tünel hedefe ulaşamadı ({host}); otomatik fetch kipine geçiliyor"
+                        ));
+                        fronting::serve_fetch(
+                            fronting::PrefixedStream::new(first_flight, client),
+                            &host,
+                        )
+                        .await;
+                    }
+                }
+                return;
+            }
+            Err(tunnel::OpenError::Rejected(e)) => {
+                util::log(&format!(
+                    "Worker hedefe bağlanamadı ({host}:{port}: {e}); otomatik fetch kipine geçiliyor"
+                ));
                 if client
                     .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     .await
                     .is_ok()
                 {
-                    tunnel::bridge(client, h).await;
+                    fronting::serve_fetch(client, &host).await;
                 }
                 return;
             }
-            Err(e) => {
+            Err(tunnel::OpenError::Tunnel(e)) => {
                 util::log(&format!("tünel açılamadı ({host}:{port}): {e}"));
             }
         }
@@ -272,6 +339,19 @@ async fn handle_connect(mut client: TcpStream, target: String, chunk: usize) {
                         .is_ok()
                     {
                         tunnel::bridge(client, h).await;
+                    }
+                    return;
+                }
+                Err(tunnel::OpenError::Rejected(e)) => {
+                    util::log(&format!(
+                        "Worker hedefe bağlanamadı ({host}:{port}: {e}); otomatik fetch kipine geçiliyor"
+                    ));
+                    if client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_ok()
+                    {
+                        fronting::serve_fetch(client, &host).await;
                     }
                     return;
                 }

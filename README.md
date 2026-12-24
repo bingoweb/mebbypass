@@ -2,7 +2,7 @@
 
 # 🛰️ mebbypass
 
-[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.6.0-blue)](#)
+[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.7.0-blue)](#)
 [![rust](https://img.shields.io/badge/Rust-1.80%2B-informational?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![platform](https://img.shields.io/badge/platform-Pardus%20ETAP%2023%20%7C%20Debian%2012-green)](#)
 [![arayüz](https://img.shields.io/badge/aray%C3%BCz-GTK3-purple)](#)
@@ -38,7 +38,7 @@ yerel ikilidir. Python ya da ayrı bir çalışma zamanı gerekmez.
 | ✂️ | **ClientHello parçalama** | DPI'yi şaşırtmak için TLS el sıkışması küçük TCP parçalarına bölünür (TLS kayıt sınırlarına saygılı; istenirse kapatılır) |
 | 🪪 | **Alan adı önleme (fronting)** | Ağ geçidi TLS'yi çözüp `Host` başlığına göre engelliyorsa (MEB "Erişim Engeli" 503) engelli alan adı, incelemeden muaf bir SNI (ör. `api.whatsapp.net`) ve yerel sertifika otoritesiyle aktarılır |
 | 🛰️ | **Şifreli uç tüneli (gizlilik kipi)** | Tüm HTTPS/HTTP trafiği, ChaCha20 + dolgulu, çoklu akışlı şifreli WebSocket tüneliyle izinli `workers.dev` ucundaki `mebbypass-edge` işçisinden geçer; ağ geçidi yalnızca opak bir bağlantı görür |
-| ☁️ | **Worker fetch kipi** | Cloudflare'de barındırılan engelli sitelerde (Cloudflare IP aralıklarına ham TCP bağlantısı yapılamaz) istekler tünel içindeki Worker `fetch()` özelliğiyle aktarılır; yerel sertifikayla tarayıcıya sorunsuz görünür |
+| ☁️ | **Worker fetch kipi (otomatik)** | Cloudflare adreslerinde ya da Worker hedefe TCP bağlanamadığında istekler tünel içindeki Worker `fetch()` özelliğiyle aktarılır; site listesi yoktur, her hedef için otomatik seçilir. Ücretsiz plandaki 50 alt istek sınırı için kanal 40 istekte bir tazelenir (yeni Worker çağrısı) |
 
 Ek olarak: **çok uçlu tünel yedeği** (`tunnel.json` içindeki `urls` listesi
 sırayla denenir), **Cloudflare IP aralığı tespiti** (fetch kipine otomatik
@@ -53,7 +53,7 @@ testi** (boş SNI, DoT, QUIC, ECH, IPv6…).
 ## 📦 Kurulum (.deb)
 
 ```bash
-sudo dpkg -i mebbypass_0.6.0-1_amd64.deb
+sudo dpkg -i mebbypass_0.7.0-1_amd64.deb
 sudo apt-get install -f   # eksik bağımlılık varsa tamamlar
 ```
 
@@ -78,6 +78,7 @@ mebbypass --gui               # GTK arayüzü
 mebbypass --test              # DoH + SNI kendini testi
 mebbypass --tani              # teşhis raporu (masaüstüne Markdown)
 mebbypass --chunk 0           # ClientHello parçalamayı kapatır
+mebbypass --guncelle          # GitHub'dan güncelleme denetle (root ise kur)
 ```
 
 - Varsayılan port 8080'dir; doluysa 8081, 8888, 9090, 3128, 8443, 1080
@@ -107,13 +108,44 @@ mebbypass --chunk 0           # ClientHello parçalamayı kapatır
 - `all: true` (varsayılan): tüm HTTPS trafiği ve DoH tünelden geçer; düz HTTP
   istekleri HTTPS'e yönlendirilir.
 - `urls`: birden fazla uç; ilk erişilebilen kullanılır (`url` sona eklenir).
+- Protokol v5: Worker `socket.opened` ile hedef bağlantısının kurulup
+  kurulmadığını bildirir (`OPENOK`/`OPENFAIL`); kurulamazsa istemci aynı
+  bağlantıda tarayıcının ClientHello'sunu yerel TLS'e geri besleyip fetch
+  kipine geçer. Fetch akışları bir kanalda 40 isteğe ulaşınca kanal emekliye
+  ayrılır ve yeni WebSocket oturumu açılır; ücretsiz plandaki 50 alt istek
+  sınırı aşılmaz.
 - Eski `?k=TOKEN` biçimi ve `MEBBYPASS_TUNNEL_URL` ortam değişkeni de okunur.
 - Protokol v4: `[tür 1B][sid 2B][uzunluk 4B][yük]` paketleri ChaCha20 akış
   şifresiyle şifrelenir, her WebSocket çerçevesine rastgele dolgu eklenir,
   dış TLS ClientHello parçalı gönderilir. Paket türleri: OPEN, DATA, CLOSE,
   FETCH, ENDREQ, RESPHEAD.
 
+## ⚡ Otomatik güncelleme
+
+Paket kurulunca root systemd servisi `mebbypass-guncelle.service` etkinleşir
+(`ExecStart=/usr/bin/mebbypass --guncelle-bekci`). Servis GitHub'ın son sürüm
+API'sini ETag koşullu istekle 15 saniyede bir yoklar; yeni sürüm çıkınca:
+
+1. `amd64 .deb` paketini indirir, GitHub'ın yayınladığı SHA-256 özetiyle
+   doğrular, `dpkg-deb -f` ile paket sürümünü denetler,
+2. `dpkg -i` ile kurar; çalışan proxy'yi yeni ikiliyle yeniden başlatır
+   (kalıcı systemd birimi mevcut değilse bir sonraki açılışta etkin olur),
+3. kendini yeni sürümle yeniden başlatır (`Restart=always`).
+
+Kimlik doğrulaması gerekmez; sürüm yayını yapıldıktan sonra kurulu
+bilgisayarlar en geç ~15 saniye içinde güncellenir. Günlük:
+`/var/log/mebbypass-guncelle.log`. Elle denetim: `sudo mebbypass --guncelle`.
+
 ## 🗒️ Sürüm notları
+
+**0.7.0 — otomatik güncelleme + akıllı fetch kipi**
+
+- GitHub sürümlerinden otomatik güncelleyici (`--guncelle-bekci` systemd
+  servisi, SHA-256 doğrulamalı, proxy'yi yeni sürümle yeniden başlatan).
+- Fetch kipinde site listesi kaldırıldı: Worker `OPENOK`/`OPENFAIL` ve
+  ilk-veri denetimiyle her hedef için otomatik fetch geçişi; 50 alt istek
+  sınırı için kanal başına 40 istekte yeni WebSocket oturumu.
+- `mebbypass --guncelle` elle denetim komutu.
 
 **0.6.0 — tüm kod Rust'a geçti**
 

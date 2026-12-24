@@ -8,9 +8,18 @@ if [ "$1" = "configure" ]; then
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
         gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
     fi
+    # Otomatik güncelleyiciyi etkinleştir. Güncellemeyi bu servisin kendisi
+    # başlattıysa zaten etkindir; yeniden başlatmayı updater kendisi yapar
+    # (dpkg'yi öldürmemek için burada restart yapılmaz).
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable mebbypass-guncelle.service >/dev/null 2>&1 || true
+        systemctl start --no-block mebbypass-guncelle.service >/dev/null 2>&1 || true
+    fi
 fi
 
 echo "mebbypass kuruldu."
 echo "  Grafik arayüz  : Uygulamalar menüsünde 'mebbypass' veya 'mebbypass-gui'"
 echo "  Komut satırı   : mebbypass --sistem"
 echo "  Otomatik teşhis: mebbypass --tani   (rapor masaüstüne)"
+echo "  Otomatik güncelleme: etkin (GitHub sürümleri, anında kurulur)"

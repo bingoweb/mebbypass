@@ -12,6 +12,7 @@ pub mod sni;
 pub mod system;
 pub mod tls;
 pub mod tunnel;
+pub mod update;
 pub mod util;
 pub mod diagnosis;
 

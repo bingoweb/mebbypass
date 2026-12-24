@@ -2,6 +2,12 @@
 set -e
 
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl disable --now mebbypass-guncelle.service >/dev/null 2>&1 || true
+    fi
+    rm -rf /var/lib/mebbypass-update 2>/dev/null || true
+    rm -f /var/log/mebbypass-guncelle.log 2>/dev/null || true
+
     pkill -f "/usr/bin/mebbypass --sistem" 2>/dev/null || true
 
     # Otomatik başlatma birimleri paketle birlikte kaldırılmalı; aksi hâlde

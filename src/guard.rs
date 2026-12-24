@@ -458,6 +458,12 @@ fn rollback(c: &Conf, reason: &str) {
     ] {
         let _ = fs::remove_file(f);
     }
+    let _ = Command::new("systemctl")
+        .args(["disable", "--now", "mebbypass-guncelle.service"])
+        .output();
+    let _ = fs::remove_file("/usr/lib/systemd/system/mebbypass-guncelle.service");
+    let _ = fs::remove_dir_all("/var/lib/mebbypass-update");
+    let _ = fs::remove_file("/var/log/mebbypass-guncelle.log");
     let _ = Command::new("systemctl").args(["disable", "mebbypass-guard.service"]).output();
     let _ = fs::remove_file("/etc/systemd/system/mebbypass-guard.service");
     let _ = fs::remove_dir_all("/usr/local/lib/mebbypass-guard");

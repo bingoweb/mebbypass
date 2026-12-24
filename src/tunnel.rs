@@ -6,7 +6,7 @@
 //!   1 OPEN, 2 DATA, 3 CLOSE, 4 FETCH (HTTP meta), 5 ENDREQ, 6 RESPHEAD
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -38,6 +38,12 @@ pub const T_CLOSE: u8 = 3;
 pub const T_FETCH: u8 = 4;
 pub const T_ENDREQ: u8 = 5;
 pub const T_RESPHEAD: u8 = 6;
+/// v5: Worker hedefe TCP bağlantısının kurulup kurulamadığını bildirir.
+pub const T_OPENOK: u8 = 7;
+pub const T_OPENFAIL: u8 = 8;
+/// Tek Worker çağrısında (WebSocket oturumunda) ücretsiz planda en çok 50
+/// alt istek (fetch) yapılabilir; kanal bu sayıya yaklaşınca emekliye ayrılır.
+const FETCH_LIMIT_PER_CHANNEL: u32 = 40;
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
@@ -58,32 +64,13 @@ pub struct Conf {
     pub endpoints: Vec<Endpoint>,
     pub token: String,
     pub all: bool,
-    pub fetch_hosts: Vec<String>,
 }
-
-/// Ham tünelin bağlanamadığı (Cloudflare IP'si olmayan ama Worker'dan
-/// erişilemeyen) bilinen siteler; fetch kipiyle aktarılır.
-pub const DEFAULT_FETCH_HOSTS: &[&str] = &[
-    "stackoverflow.com",
-    "stackexchange.com",
-    "superuser.com",
-    "serverfault.com",
-    "askubuntu.com",
-    "mathoverflow.net",
-    "x.com",
-    "twitter.com",
-];
 
 pub fn parse_conf() -> Result<Conf, String> {
     if let Ok(env_url) = std::env::var("MEBBYPASS_TUNNEL_URL") {
         if !env_url.trim().is_empty() {
             let ep = parse_endpoint(&env_url, "")?;
-            return Ok(Conf {
-                endpoints: vec![ep],
-                token: String::new(),
-                all: true,
-                fetch_hosts: DEFAULT_FETCH_HOSTS.iter().map(|s| s.to_string()).collect(),
-            });
+            return Ok(Conf { endpoints: vec![ep], token: String::new(), all: true });
         }
     }
     let path = util::state_dir().join("tunnel.json");
@@ -91,19 +78,6 @@ pub fn parse_conf() -> Result<Conf, String> {
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("tunnel.json: {e}"))?;
     let token = v.get("token").and_then(|t| t.as_str()).unwrap_or("").to_string();
     let all = v.get("all").and_then(|a| a.as_bool()).unwrap_or(true);
-    let mut fetch_hosts: Vec<String> = Vec::new();
-    if let Some(arr) = v.get("fetch_hosts").and_then(|f| f.as_array()) {
-        for h in arr {
-            if let Some(s) = h.as_str() {
-                if !s.trim().is_empty() {
-                    fetch_hosts.push(s.trim().to_ascii_lowercase());
-                }
-            }
-        }
-    }
-    if fetch_hosts.is_empty() {
-        fetch_hosts = DEFAULT_FETCH_HOSTS.iter().map(|s| s.to_string()).collect();
-    }
     let mut urls: Vec<String> = Vec::new();
     if let Some(arr) = v.get("urls").and_then(|u| u.as_array()) {
         for u in arr {
@@ -131,7 +105,7 @@ pub fn parse_conf() -> Result<Conf, String> {
     if endpoints.is_empty() {
         return Err("tünel adresi geçersiz".into());
     }
-    Ok(Conf { endpoints, token, all, fetch_hosts })
+    Ok(Conf { endpoints, token, all })
 }
 
 fn parse_endpoint(url: &str, top_token: &str) -> Result<Endpoint, String> {
@@ -176,15 +150,6 @@ pub fn all_enabled() -> bool {
     parse_conf().map(|c| c.all).unwrap_or(false)
 }
 
-/// Bu host fetch kipiyle mi aktarılmalı (yapılandırmadaki liste)?
-pub fn fetch_host(host: &str) -> bool {
-    let hl = host.to_ascii_lowercase();
-    let Ok(c) = parse_conf() else { return false };
-    c.fetch_hosts
-        .iter()
-        .any(|e| hl == *e || hl.ends_with(&format!(".{e}")))
-}
-
 // ------------------------------------------------------------ ChaCha20 (RFC 8439)
 
 pub fn tunnel_key(token: &str) -> [u8; 32] {
@@ -221,7 +186,26 @@ impl ChaCha20Stream {
 pub enum StreamEvent {
     Data(Vec<u8>),
     Head(Vec<u8>),
+    OpenOk,
+    OpenFail(String),
     Closed,
+}
+
+/// Tünel açma hatası: hedefe Worker'dan ulaşılamadı mı (fetch kipine
+/// düşülür) yoksa tünel kanalının kendisi mi kurulamadı?
+#[derive(Debug)]
+pub enum OpenError {
+    Rejected(String),
+    Tunnel(String),
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenError::Rejected(e) => write!(f, "hedef reddedildi: {e}"),
+            OpenError::Tunnel(e) => write!(f, "{e}"),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -265,7 +249,7 @@ impl HandleReceiver {
             loop {
                 match self.rx.recv().await {
                     Some(StreamEvent::Data(p)) => return Ok(p),
-                    Some(StreamEvent::Head(_)) => continue,
+                    Some(StreamEvent::Head(_)) | Some(StreamEvent::OpenOk) | Some(StreamEvent::OpenFail(_)) => continue,
                     Some(StreamEvent::Closed) | None => return Ok(Vec::new()),
                 }
             }
@@ -273,6 +257,34 @@ impl HandleReceiver {
         match timeout {
             Some(t) => tokio::time::timeout(t, fut).await.map_err(|_| "tünel akışı zaman aşımı".to_string())?,
             None => fut.await,
+        }
+    }
+
+    /// Worker'dan OPEN yanıtını bekler. Yeni işçi hedef bağlantısı kurulunca
+    /// OpenOk, kurulamayınca OpenFail gönderir; eski işçi hiçbirini göndermez
+    /// (kısa bekleme sonrası uyumluluk için başarılı sayılır).
+    pub async fn wait_open(&mut self, timeout: Duration) -> Result<(), String> {
+        let fut = async {
+            loop {
+                match self.rx.recv().await {
+                    Some(StreamEvent::OpenOk) => return Ok(()),
+                    Some(StreamEvent::OpenFail(msg)) => {
+                        return Err(if msg.is_empty() {
+                            "hedef bağlantısı kurulamadı".to_string()
+                        } else {
+                            msg
+                        })
+                    }
+                    Some(StreamEvent::Closed) | None => {
+                        return Err("hedef bağlantısı kurulamadı".to_string())
+                    }
+                    Some(StreamEvent::Data(_)) | Some(StreamEvent::Head(_)) => return Ok(()),
+                }
+            }
+        };
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(r) => r,
+            Err(_) => Ok(()),
         }
     }
     pub fn close(&self) {
@@ -326,6 +338,23 @@ pub struct Channel {
     streams: std::sync::Mutex<HashMap<u16, mpsc::UnboundedSender<StreamEvent>>>,
     next_sid: AtomicU16,
     dead: AtomicBool,
+    fetch_count: AtomicU32,
+    fetch_retired: AtomicBool,
+}
+
+impl Channel {
+    /// Kanalı nazikçe kapat (WebSocket Close çerçevesi gönderir, okuyucu biter).
+    pub fn shutdown(self: &Arc<Self>) {
+        if self.dead.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let ch = self.clone();
+        tokio::spawn(async move {
+            let mut g = ch.send.lock().await;
+            let _ = g.sink.send(Message::Close(None)).await;
+            let _ = g.sink.close().await;
+        });
+    }
 }
 
 impl Channel {
@@ -449,6 +478,8 @@ async fn ws_connect_ep(ep: &Endpoint, token: &str) -> Result<Arc<Channel>, Strin
         streams: std::sync::Mutex::new(HashMap::new()),
         next_sid: AtomicU16::new(1),
         dead: AtomicBool::new(false),
+        fetch_count: AtomicU32::new(0),
+        fetch_retired: AtomicBool::new(false),
     });
 
     // Okuyucu görevi
@@ -494,6 +525,10 @@ async fn ws_connect_ep(ep: &Endpoint, token: &str) -> Result<Arc<Channel>, Strin
                     T_DATA => Some(StreamEvent::Data(payload)),
                     T_CLOSE => Some(StreamEvent::Closed),
                     T_RESPHEAD => Some(StreamEvent::Head(payload)),
+                    T_OPENOK => Some(StreamEvent::OpenOk),
+                    T_OPENFAIL => Some(StreamEvent::OpenFail(
+                        String::from_utf8_lossy(&payload).to_string(),
+                    )),
                     _ => None,
                 };
                 if let Some(ev) = event {
@@ -540,9 +575,25 @@ async fn new_channel() -> Result<Arc<Channel>, String> {
 static POOL: LazyLock<tokio::sync::Mutex<Vec<Arc<Channel>>>> =
     LazyLock::new(|| tokio::sync::Mutex::new(Vec::new()));
 
+/// Havuzdaki ölü ve boşalmış emekli kanalları ayıklar; kapatılacakları döndürür.
+fn prune_pool(pool: &mut Vec<Arc<Channel>>) -> Vec<Arc<Channel>> {
+    let mut close = Vec::new();
+    pool.retain(|c| {
+        let dead = c.dead.load(Ordering::Relaxed);
+        let retired_empty = c.fetch_retired.load(Ordering::Relaxed)
+            && c.count() == 0
+            && c.fetch_count.load(Ordering::Relaxed) > 0;
+        if retired_empty && !dead {
+            close.push(c.clone());
+        }
+        !dead && !retired_empty
+    });
+    close
+}
+
 async fn pick_channel() -> Result<Arc<Channel>, String> {
     let mut pool = POOL.lock().await;
-    pool.retain(|c| !c.dead.load(Ordering::Relaxed));
+    let to_close = prune_pool(&mut pool);
     let mut best: Option<Arc<Channel>> = None;
     for c in pool.iter() {
         let n = c.count();
@@ -551,10 +602,18 @@ async fn pick_channel() -> Result<Arc<Channel>, String> {
         }
     }
     if let Some(b) = best {
+        drop(pool);
+        for c in to_close {
+            c.shutdown();
+        }
         return Ok(b);
     }
     if pool.len() >= MAX_CHANNELS {
         if let Some(b) = pool.iter().min_by_key(|c| c.count()).cloned() {
+            drop(pool);
+            for c in to_close {
+                c.shutdown();
+            }
             return Ok(b);
         }
     }
@@ -562,22 +621,68 @@ async fn pick_channel() -> Result<Arc<Channel>, String> {
     let ch = new_channel().await?;
     let mut pool = POOL.lock().await;
     pool.push(ch.clone());
+    drop(pool);
+    for c in to_close {
+        c.shutdown();
+    }
     Ok(ch)
 }
 
-/// Hedef için ham TCP tünel akışı açar (kanal gerekirse el sıkışır).
-pub async fn open_tunnel(host: &str, port: u16) -> Result<Handle, String> {
+/// Fetch akışı için kanal seçer; çağrı kotası dolan kanalı emekliye ayırıp
+/// yeni bir WebSocket oturumu (yeni Worker çağrısı, taze 50 alt istek
+/// hakkı) açar. Böylece site başına liste gerekmez, sınır aşılmaz.
+async fn pick_fetch_channel() -> Result<Arc<Channel>, String> {
+    let mut pool = POOL.lock().await;
+    let to_close = prune_pool(&mut pool);
+    if let Some(c) = pool.iter().find(|c| {
+        !c.fetch_retired.load(Ordering::Relaxed)
+            && c.fetch_count.load(Ordering::Relaxed) < FETCH_LIMIT_PER_CHANNEL
+            && c.count() < MAX_STREAMS_PER_CHANNEL
+    }) {
+        let n = c.fetch_count.fetch_add(1, Ordering::SeqCst) + 1;
+        if n >= FETCH_LIMIT_PER_CHANNEL {
+            c.fetch_retired.store(true, Ordering::SeqCst);
+            util::log("fetch kanalı alt istek kotasını doldurdu; yeni tünel oturumu açılacak");
+        }
+        let out = c.clone();
+        drop(pool);
+        for old in to_close {
+            old.shutdown();
+        }
+        return Ok(out);
+    }
+    drop(pool);
+    let ch = new_channel().await?;
+    ch.fetch_count.store(1, Ordering::SeqCst);
+    if FETCH_LIMIT_PER_CHANNEL <= 1 {
+        ch.fetch_retired.store(true, Ordering::SeqCst);
+    }
+    let mut pool = POOL.lock().await;
+    pool.push(ch.clone());
+    drop(pool);
+    for old in to_close {
+        old.shutdown();
+    }
+    Ok(ch)
+}
+
+/// Hedef için ham TCP tünel akışı açar; Worker hedefe bağlanamazsa
+/// OpenError::Rejected döner (çağıran otomatik fetch kipine geçer).
+pub async fn open_tunnel(host: &str, port: u16) -> Result<Handle, OpenError> {
     let mut last = String::from("tünel açılamadı");
     for _ in 0..2 {
         match pick_channel().await {
             Ok(ch) => match ch.open(host, port).await {
-                Ok(h) => return Ok(h),
+                Ok(mut h) => match h.receiver.wait_open(Duration::from_millis(3000)).await {
+                    Ok(()) => return Ok(h),
+                    Err(e) => return Err(OpenError::Rejected(e)),
+                },
                 Err(e) => last = e,
             },
             Err(e) => last = e,
         }
     }
-    Err(last)
+    Err(OpenError::Tunnel(last))
 }
 
 // ------------------------------------------------------- tünel üzerinden TLS
@@ -623,7 +728,7 @@ fn spawn_duplex_bridge(handle: Handle) -> tokio::io::DuplexStream {
 
 /// Tünel üzerinden ip:443'e TLS ile istek atıp yanıtı döndürür (DoH vb.).
 pub async fn https_request(ip: &str, sni: &str, request: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
-    let handle = open_tunnel(ip, 443).await?;
+    let handle = open_tunnel(ip, 443).await.map_err(|e| e.to_string())?;
     let duplex = spawn_duplex_bridge(handle);
     let mut tls = tls::tls_on_stream(duplex, sni, true, &["http/1.1"], timeout).await?;
     let fut = async {
@@ -673,7 +778,7 @@ impl FetchResponse {
             loop {
                 match self.receiver.rx.recv().await {
                     Some(StreamEvent::Data(p)) => return Ok(p),
-                    Some(StreamEvent::Head(_)) => continue,
+                    Some(StreamEvent::Head(_)) | Some(StreamEvent::OpenOk) | Some(StreamEvent::OpenFail(_)) => continue,
                     Some(StreamEvent::Closed) | None => return Ok(Vec::new()),
                 }
             }
@@ -714,7 +819,7 @@ pub async fn fetch_request(
     if body.len() > MAX_FETCH_BODY {
         return Err("istek gövdesi çok büyük".into());
     }
-    let ch = pick_channel().await?;
+    let ch = pick_fetch_channel().await?;
     let (sid, mut rx) = ch.register();
     let sender = HandleSender { channel: ch.clone(), sid, closed: Arc::new(AtomicBool::new(false)) };
     let meta = serde_json::json!({
@@ -750,7 +855,7 @@ pub async fn fetch_request(
                     return Ok(FetchResponse { status, headers: hs, receiver });
                 }
                 Some(StreamEvent::Closed) | None => return Err("fetch hedefi yanıt vermedi".into()),
-                Some(StreamEvent::Data(_)) => continue,
+                Some(StreamEvent::Data(_)) | Some(StreamEvent::OpenOk) | Some(StreamEvent::OpenFail(_)) => continue,
             }
         }
     };
@@ -762,11 +867,18 @@ pub async fn fetch_request(
 
 // ------------------------------------------------------- tarayıcı köprüsü
 
-/// Tarayıcı TCP soketi ile tünel akışı arasında çift yönlü aktarım.
-pub async fn bridge(client: TcpStream, handle: Handle) {
-    let (mut cr, mut cw) = client.into_split();
-    let (sender, mut receiver) = handle.split();
+async fn bridge_parts(
+    cr: tokio::net::tcp::OwnedReadHalf,
+    mut cw: tokio::net::tcp::OwnedWriteHalf,
+    sender: HandleSender,
+    mut receiver: HandleReceiver,
+    first_server_data: &[u8],
+) {
+    if !first_server_data.is_empty() && cw.write_all(first_server_data).await.is_err() {
+        return;
+    }
     let to_ws = async {
+        let mut cr = cr;
         let mut buf = vec![0u8; BUF_SIZE];
         loop {
             match cr.read(&mut buf).await {
@@ -795,10 +907,21 @@ pub async fn bridge(client: TcpStream, handle: Handle) {
         let _ = cw.shutdown().await;
     };
     tokio::join!(to_ws, to_client);
-    let _ = client_unused_marker();
 }
 
-fn client_unused_marker() {}
+/// Tarayıcı TCP soketi ile tünel akışı arasında çift yönlü aktarım.
+pub async fn bridge(client: TcpStream, handle: Handle) {
+    let (cr, cw) = client.into_split();
+    let (sender, receiver) = handle.split();
+    bridge_parts(cr, cw, sender, receiver, &[]).await;
+}
+
+/// İlk sunucu verisi önceden okunmuşken kalan aktarımı sürdürür.
+pub async fn bridge_with_first(client: TcpStream, handle: Handle, first: &[u8]) {
+    let (cr, cw) = client.into_split();
+    let (sender, receiver) = handle.split();
+    bridge_parts(cr, cw, sender, receiver, first).await;
+}
 
 /// İlk veriyi tünel akışına yazar, sonra çift yönlü köprüler.
 pub async fn bridge_with_initial(client: TcpStream, handle: Handle, initial: &[u8]) {
@@ -814,10 +937,6 @@ pub async fn bridge_with_initial(client: TcpStream, handle: Handle, initial: &[u
 pub fn is_cloudflare_ip(ip: std::net::IpAddr) -> bool {
     let std::net::IpAddr::V4(v4) = ip else { return false };
     let n = u32::from(v4);
-    const RANGES: &[(u32, u8)] = &[
-        (0x67000000, 23), // 103.0.0.0? değil; aşağıdaki liste ayrı ele alınır
-    ];
-    let _ = RANGES;
     let ranges: &[(&str, u8)] = &[
         ("103.21.244.0", 22),
         ("103.22.200.0", 22),

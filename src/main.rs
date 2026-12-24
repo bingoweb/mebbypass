@@ -12,6 +12,7 @@ use mebbypass::gui;
 use mebbypass::proxy::{self, Server, StartError};
 use mebbypass::system;
 use mebbypass::tls;
+use mebbypass::update;
 use mebbypass::util;
 
 #[derive(Parser, Debug)]
@@ -47,6 +48,12 @@ struct Args {
     /// koruma nöbetçisi geri alma (root)
     #[arg(long = "korumaci-geri-al", hide = true)]
     korumaci_geri_al: Option<String>,
+    /// GitHub'dan güncelleme denetle (root ise kur)
+    #[arg(long)]
+    guncelle: bool,
+    /// otomatik güncelleme nöbetçisi (root systemd servisi)
+    #[arg(long = "guncelle-bekci", hide = true)]
+    guncelle_bekci: bool,
     /// yerel CA'yı sistem/Firefox/Chrome güvenine ekle (root)
     #[arg(long = "trust-kur", hide = true)]
     trust_kur: bool,
@@ -241,6 +248,13 @@ async fn main() {
     if let Some(reason) = args.korumaci_geri_al {
         guard::rollback_cli(&reason);
         return;
+    }
+    if args.guncelle_bekci {
+        update::run_watcher().await;
+        return;
+    }
+    if args.guncelle {
+        std::process::exit(update::run_cli().await);
     }
     if args.trust_kur {
         let ok = fronting::install_trust_if_root();
