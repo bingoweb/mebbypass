@@ -11,6 +11,9 @@ if [ "$1" = "configure" ]; then
     # Otomatik güncelleyiciyi etkinleştir. Güncellemeyi bu servisin kendisi
     # başlattıysa zaten etkindir; yeniden başlatmayı updater kendisi yapar
     # (dpkg'yi öldürmemek için burada restart yapılmaz).
+    # Yeni güncelleyici servisi başlarken proxy kapalı kaldıysa açabilsin.
+    mkdir -p /var/lib/mebbypass-update 2>/dev/null || true
+    date +%s > /var/lib/mebbypass-update/just-updated 2>/dev/null || true
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         systemctl daemon-reload >/dev/null 2>&1 || true
         systemctl enable mebbypass-guncelle.service >/dev/null 2>&1 || true

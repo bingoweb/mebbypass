@@ -586,25 +586,28 @@ fn find_running_proxy() -> Option<ProxyProc> {
     None
 }
 
-fn restart_running_proxy() {
-    let Some(p) = find_running_proxy() else {
-        ulog("çalışan proxy yok; yeni sürüm bir sonraki başlatmada etkin olacak");
-        return;
-    };
-    ulog(&format!("çalışan proxy yeniden başlatılıyor (PID {}, kullanıcı {})", p.pid, p.user));
-    unsafe {
-        libc::kill(p.pid, libc::SIGTERM);
-    }
-    let deadline = std::time::Instant::now() + Duration::from_secs(6);
-    while util::pid_alive(p.pid) && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    if util::pid_alive(p.pid) {
-        unsafe {
-            libc::kill(p.pid, libc::SIGKILL);
+/// Kullanıcının otomatik başlatması varsa onun bilgilerini bulur.
+fn find_autostart_user() -> Option<ProxyProc> {
+    let rd = fs::read_dir("/home").ok()?;
+    for e in rd.flatten() {
+        let autostart = e
+            .path()
+            .join(".config/autostart/mebbypass-autostart.desktop");
+        if !autostart.is_file() {
+            continue;
         }
-        std::thread::sleep(Duration::from_millis(300));
+        let uid = match fs::metadata(e.path()).map(|m| m.uid()) {
+            Ok(u) => u,
+            Err(_) => continue,
+        };
+        let (user, group, home) = passwd_info(uid)?;
+        return Some(ProxyProc { pid: 0, uid, user, group, home });
     }
+    None
+}
+
+/// systemd-run ile proxy'yi kullanıcı oturumunda ayrı bir birim olarak başlatır.
+fn start_proxy_process(p: &ProxyProc) -> bool {
     let _ = Command::new("systemctl").args(["stop", "mebbypass-proxy.service"]).output();
     let _ = Command::new("systemctl").args(["reset-failed", "mebbypass-proxy.service"]).output();
     let xdg = format!("/run/user/{}", p.uid);
@@ -644,19 +647,65 @@ fn restart_running_proxy() {
             } else {
                 ulog("uyarı: proxy yeniden başlatma doğrulanamadı; günlüğe bakın");
             }
+            up
         }
         Ok(o) => {
             ulog(&format!(
                 "uyarı: systemd-run başarısız ({}); proxy bir sonraki açılışta yeni sürümle başlar",
                 String::from_utf8_lossy(&o.stderr).trim()
             ));
+            false
         }
         Err(e) => {
             ulog(&format!(
                 "uyarı: systemd-run çalıştırılamadı ({e}); proxy bir sonraki açılışta yeni sürümle başlar"
             ));
+            false
         }
     }
+}
+
+fn restart_running_proxy() {
+    let Some(p) = find_running_proxy() else {
+        ulog("çalışan proxy yok; yeni sürüm bir sonraki başlatmada etkin olacak");
+        return;
+    };
+    ulog(&format!("çalışan proxy yeniden başlatılıyor (PID {}, kullanıcı {})", p.pid, p.user));
+    unsafe {
+        libc::kill(p.pid, libc::SIGTERM);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    while util::pid_alive(p.pid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    if util::pid_alive(p.pid) {
+        unsafe {
+            libc::kill(p.pid, libc::SIGKILL);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    start_proxy_process(&p);
+}
+
+/// Bir önceki sürümün güncelleyicisi proxy'yi yeniden başlatamadan çıktıysa
+/// (postinst'in bıraktığı `just-updated` işaretiyle) yeni sürüm proxy'yi açar.
+fn heal_proxy_after_update() {
+    let marker = Path::new(STATE_DIR).join("just-updated");
+    if !marker.exists() {
+        return;
+    }
+    if find_running_proxy().is_none() {
+        if let Some(p) = find_autostart_user() {
+            ulog(&format!(
+                "güncelleme sonrası proxy kapalı; {} kullanıcısı için başlatılıyor",
+                p.user
+            ));
+            if !start_proxy_process(&p) {
+                ulog("uyarı: güncelleme sonrası proxy başlatılamadı");
+            }
+        }
+    }
+    let _ = fs::remove_file(&marker);
 }
 
 // ------------------------------------------------------------ döngü
@@ -664,6 +713,7 @@ fn restart_running_proxy() {
 /// systemd servisi olarak çalışan güncelleme nöbetçisi.
 pub async fn run_watcher() {
     ulog(&format!("güncelleme nöbetçisi başladı (kurulu {VERSION_STR})"));
+    heal_proxy_after_update();
     loop {
         match check_once(true).await {
             Ok(u) if u.installed => {
