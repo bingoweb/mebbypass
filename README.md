@@ -2,7 +2,7 @@
 
 # 🛰️ mebbypass
 
-[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.7.0-blue)](#)
+[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.7.1-blue)](#)
 [![rust](https://img.shields.io/badge/Rust-1.80%2B-informational?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![platform](https://img.shields.io/badge/platform-Pardus%20ETAP%2023%20%7C%20Debian%2012-green)](#)
 [![arayüz](https://img.shields.io/badge/aray%C3%BCz-GTK3-purple)](#)
@@ -53,7 +53,7 @@ testi** (boş SNI, DoT, QUIC, ECH, IPv6…).
 ## 📦 Kurulum (.deb)
 
 ```bash
-sudo dpkg -i mebbypass_0.7.0-1_amd64.deb
+sudo dpkg -i mebbypass_0.7.1-1_amd64.deb
 sudo apt-get install -f   # eksik bağımlılık varsa tamamlar
 ```
 
@@ -137,6 +137,12 @@ bilgisayarlar en geç ~15 saniye içinde güncellenir. Günlük:
 `/var/log/mebbypass-guncelle.log`. Elle denetim: `sudo mebbypass --guncelle`.
 
 ## 🗒️ Sürüm notları
+
+**0.7.1 — fetch kanal rotasyonu yarışı düzeltildi**
+
+- Fetch akışı kanala kilit altında kaydediliyor; aynı anda gelen isteklerde
+  emekliye ayrılan kanalın erken kapatılıp nadiren 502 üretmesi giderildi.
+- Ham tünel akışları emekli fetch kanallarına atanmaz.
 
 **0.7.0 — otomatik güncelleme + akıllı fetch kipi**
 

@@ -596,6 +596,9 @@ async fn pick_channel() -> Result<Arc<Channel>, String> {
     let to_close = prune_pool(&mut pool);
     let mut best: Option<Arc<Channel>> = None;
     for c in pool.iter() {
+        if c.fetch_retired.load(Ordering::Relaxed) {
+            continue;
+        }
         let n = c.count();
         if n < MAX_STREAMS_PER_CHANNEL && best.as_ref().map(|b| n < b.count()).unwrap_or(true) {
             best = Some(c.clone());
@@ -608,8 +611,17 @@ async fn pick_channel() -> Result<Arc<Channel>, String> {
         }
         return Ok(b);
     }
-    if pool.len() >= MAX_CHANNELS {
-        if let Some(b) = pool.iter().min_by_key(|c| c.count()).cloned() {
+    let active_count = pool
+        .iter()
+        .filter(|c| !c.fetch_retired.load(Ordering::Relaxed))
+        .count();
+    if active_count >= MAX_CHANNELS {
+        if let Some(b) = pool
+            .iter()
+            .filter(|c| !c.fetch_retired.load(Ordering::Relaxed))
+            .min_by_key(|c| c.count())
+            .cloned()
+        {
             drop(pool);
             for c in to_close {
                 c.shutdown();
@@ -631,7 +643,7 @@ async fn pick_channel() -> Result<Arc<Channel>, String> {
 /// Fetch akışı için kanal seçer; çağrı kotası dolan kanalı emekliye ayırıp
 /// yeni bir WebSocket oturumu (yeni Worker çağrısı, taze 50 alt istek
 /// hakkı) açar. Böylece site başına liste gerekmez, sınır aşılmaz.
-async fn pick_fetch_channel() -> Result<Arc<Channel>, String> {
+async fn pick_fetch_channel() -> Result<(Arc<Channel>, u16, mpsc::UnboundedReceiver<StreamEvent>), String> {
     let mut pool = POOL.lock().await;
     let to_close = prune_pool(&mut pool);
     if let Some(c) = pool.iter().find(|c| {
@@ -644,12 +656,15 @@ async fn pick_fetch_channel() -> Result<Arc<Channel>, String> {
             c.fetch_retired.store(true, Ordering::SeqCst);
             util::log("fetch kanalı alt istek kotasını doldurdu; yeni tünel oturumu açılacak");
         }
+        // Akışı kilit altında kaydet: emekli kanalın boş görünüp erken
+        // kapatılması yarışını önler.
+        let (sid, rx) = c.register();
         let out = c.clone();
         drop(pool);
         for old in to_close {
             old.shutdown();
         }
-        return Ok(out);
+        return Ok((out, sid, rx));
     }
     drop(pool);
     let ch = new_channel().await?;
@@ -657,13 +672,14 @@ async fn pick_fetch_channel() -> Result<Arc<Channel>, String> {
     if FETCH_LIMIT_PER_CHANNEL <= 1 {
         ch.fetch_retired.store(true, Ordering::SeqCst);
     }
+    let (sid, rx) = ch.register();
     let mut pool = POOL.lock().await;
     pool.push(ch.clone());
     drop(pool);
     for old in to_close {
         old.shutdown();
     }
-    Ok(ch)
+    Ok((ch, sid, rx))
 }
 
 /// Hedef için ham TCP tünel akışı açar; Worker hedefe bağlanamazsa
@@ -819,8 +835,7 @@ pub async fn fetch_request(
     if body.len() > MAX_FETCH_BODY {
         return Err("istek gövdesi çok büyük".into());
     }
-    let ch = pick_fetch_channel().await?;
-    let (sid, mut rx) = ch.register();
+    let (ch, sid, mut rx) = pick_fetch_channel().await?;
     let sender = HandleSender { channel: ch.clone(), sid, closed: Arc::new(AtomicBool::new(false)) };
     let meta = serde_json::json!({
         "method": method,
