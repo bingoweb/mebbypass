@@ -21,9 +21,12 @@ use crate::util;
 use crate::VERSION as VERSION_STR;
 
 const API_URL: &str = "https://api.github.com/repos/bingoweb/mebbypass/releases/latest";
+/// Sürüm yoklaması API kotasından (paylaşılan okul IP'sinde 60/saat) etkilenmeyen
+/// Atom akışıyla yapılır; koşullu istekte ETag değişmediyse 304 döner.
+const FEED_URL: &str = "https://github.com/bingoweb/mebbypass/releases.atom";
 const STATE_DIR: &str = "/var/lib/mebbypass-update";
 const LOG_FILE: &str = "/var/log/mebbypass-guncelle.log";
-const ETAG_FILE: &str = "/var/lib/mebbypass-update/etag";
+const ETAG_FILE: &str = "/var/lib/mebbypass-update/etag-atom";
 const POLL_OK_SECS: u64 = 15;
 const POLL_ERR_SECS: u64 = 60;
 const POLL_RATE_LIMIT_SECS: u64 = 600;
@@ -306,39 +309,96 @@ pub struct UpdateCheck {
     pub installed: bool,
 }
 
-/// Bir kez denetler; `install` ve root ise indirip kurar.
-pub async fn check_once(install: bool) -> Result<UpdateCheck, String> {
-    ensure_state_dir();
-    let mut etag = read_etag();
-    let res = http_get(API_URL, etag.as_deref(), 1 << 20).await?;
+/// Atom akışından en son sürüm etiketini okur (API kotası kullanmaz).
+async fn latest_tag_feed() -> Result<Option<String>, String> {
+    let etag = read_etag();
+    let res = http_get(FEED_URL, etag.as_deref(), 1 << 20).await?;
     if let Some(e) = res.header("etag") {
         if etag.as_deref() != Some(e) {
             write_etag(e);
-            etag = Some(e.to_string());
         }
     }
     if res.status == 304 {
-        return Ok(UpdateCheck { new_version: None, installed: false });
+        return Ok(None);
     }
     if res.status != 200 {
-        return Err(format!("GitHub API HTTP {}", res.status));
+        return Err(format!("GitHub akışı HTTP {}", res.status));
     }
-    let json: serde_json::Value =
-        serde_json::from_slice(&res.body).map_err(|e| format!("GitHub JSON: {e}"))?;
-    let rel = match parse_release(&json) {
-        Ok(r) => r,
-        Err(e) if e.contains("ön sürüm") => return Ok(UpdateCheck { new_version: None, installed: false }),
-        Err(e) => return Err(e),
+    let text = String::from_utf8_lossy(&res.body);
+    let start = text.find("<entry>").unwrap_or(0);
+    let sub = &text[start..];
+    if let Some(i) = sub.find("/releases/tag/") {
+        let rest = &sub[i + "/releases/tag/".len()..];
+        let tag: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+            .collect();
+        let tag = tag.trim_start_matches(['v', 'V']).trim().to_string();
+        if !tag.is_empty() {
+            return Ok(Some(tag));
+        }
+    }
+    Err("Atom akışında sürüm etiketi bulunamadı".into())
+}
+
+/// Yeni sürüm bulununca API'den varlık adresi/özetini almayı dener; API
+/// kotası dolmuşsa None döner (adres ve .sha256 yan dosyasıyla devam edilir).
+async fn try_api_asset(version: &str) -> Option<AssetInfo> {
+    let res = http_get(API_URL, None, 1 << 20).await.ok()?;
+    if res.status != 200 {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_slice(&res.body).ok()?;
+    let rel = parse_release(&json).ok()?;
+    if rel.version_raw != version {
+        return None;
+    }
+    Some(rel.asset)
+}
+
+/// Bir kez denetler; `install` ve root ise indirip kurar.
+pub async fn check_once(install: bool) -> Result<UpdateCheck, String> {
+    ensure_state_dir();
+    let Some(feed_ver) = latest_tag_feed().await? else {
+        return Ok(UpdateCheck { new_version: None, installed: false });
     };
-    let remote = parse_version(&rel.version_raw).ok_or("uzak sürüm biçimi geçersiz")?;
+    let remote = parse_version(&feed_ver).ok_or("uzak sürüm biçimi geçersiz")?;
     let current = parse_version(VERSION_STR).ok_or("yerel sürüm biçimi geçersiz")?;
     if remote <= current {
         return Ok(UpdateCheck { new_version: None, installed: false });
     }
     ulog(&format!(
-        "yeni sürüm bulundu: v{} (kurulu {})",
-        rel.version_raw, VERSION_STR
+        "yeni sürüm bulundu: v{feed_ver} (kurulu {VERSION_STR})"
     ));
+    let rel = match try_api_asset(&feed_ver).await {
+        Some(asset) => ReleaseInfo { version_raw: feed_ver.clone(), asset },
+        None => ReleaseInfo {
+            version_raw: feed_ver.clone(),
+            asset: AssetInfo {
+                name: format!("mebbypass_{feed_ver}-1_amd64.deb"),
+                url: format!(
+                    "https://github.com/bingoweb/mebbypass/releases/download/v{feed_ver}/mebbypass_{feed_ver}-1_amd64.deb"
+                ),
+                digest: None,
+            },
+        },
+    };
+    let mut sidecar_digest: Option<String> = None;
+    if rel.asset.digest.is_none() {
+        // Yayınla birlikte yüklenen .sha256 yan dosyası (API kotası gerekmez).
+        let sha_url = format!("{}.sha256", rel.asset.url);
+        if let Ok(r) = http_get(&sha_url, None, 4096).await {
+            if r.status == 200 {
+                let txt = String::from_utf8_lossy(&r.body);
+                if let Some(tok) = txt.split_whitespace().next() {
+                    if tok.len() == 64 && tok.chars().all(|c| c.is_ascii_hexdigit()) {
+                        sidecar_digest = Some(format!("sha256:{}", tok.to_ascii_lowercase()));
+                    }
+                }
+            }
+        }
+    }
+    let asset_digest = rel.asset.digest.clone().or(sidecar_digest);
 
     // İndir (GitHub varlık adresleri objects.githubusercontent.com'a
     // yönlendirir; yönlendirmeleri izle).
@@ -366,7 +426,7 @@ pub async fn check_once(install: bool) -> Result<UpdateCheck, String> {
     if dl.status != 200 {
         return Err(format!("paket indirilemedi: HTTP {}", dl.status));
     }
-    if let Some(ref digest) = rel.asset.digest {
+    if let Some(ref digest) = asset_digest {
         if let Some(expected) = digest.strip_prefix("sha256:") {
             let mut h = Sha256::new();
             h.update(&dl.body);
@@ -615,7 +675,11 @@ pub async fn run_watcher() {
                 tokio::time::sleep(Duration::from_secs(POLL_OK_SECS)).await;
             }
             Err(e) => {
-                let secs = if e.contains("403") { POLL_RATE_LIMIT_SECS } else { POLL_ERR_SECS };
+                let secs = if e.contains("429") || e.contains("HTTP 403") {
+                    POLL_RATE_LIMIT_SECS
+                } else {
+                    POLL_ERR_SECS
+                };
                 // Öksüz kalan geçici paketi temizle.
                 let _ = fs::remove_file(Path::new(STATE_DIR).join(".yeni.deb"));
                 ulog(&format!("denetim hatası: {e} ({secs} sn sonra yeniden)"));

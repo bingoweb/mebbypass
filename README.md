@@ -2,7 +2,7 @@
 
 # 🛰️ mebbypass
 
-[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.7.4-blue)](#)
+[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.7.5-blue)](#)
 [![rust](https://img.shields.io/badge/Rust-1.80%2B-informational?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![platform](https://img.shields.io/badge/platform-Pardus%20ETAP%2023%20%7C%20Debian%2012-green)](#)
 [![arayüz](https://img.shields.io/badge/aray%C3%BCz-GTK3-purple)](#)
@@ -53,7 +53,7 @@ testi** (boş SNI, DoT, QUIC, ECH, IPv6…).
 ## 📦 Kurulum (.deb)
 
 ```bash
-sudo dpkg -i mebbypass_0.7.4-1_amd64.deb
+sudo dpkg -i mebbypass_0.7.5-1_amd64.deb
 sudo apt-get install -f   # eksik bağımlılık varsa tamamlar
 ```
 
@@ -137,6 +137,14 @@ bilgisayarlar en geç ~15 saniye içinde güncellenir. Günlük:
 `/var/log/mebbypass-guncelle.log`. Elle denetim: `sudo mebbypass --guncelle`.
 
 ## 🗒️ Sürüm notları
+
+**0.7.5 — sürüm yoklaması API kotasından bağımsız (Atom akışı)**
+
+- Paylaşılan okul IP'sinde GitHub API'nin 60/saat kotası dolunca güncelleme
+  403 alıyordu. Yoklama artık `releases.atom` akışıyla (ETag koşullu, API
+  kotası dışı) yapılıyor; yeni sürüm görülünce API'den varlık özeti alınır,
+  alınamazsa paket adı kuralla üretilip `.sha256` yan dosyasıyla doğrulanır.
+- Sürüm yayınlarına `mebbypass_<sürüm>-1_amd64.deb.sha256` dosyası da eklenir.
 
 **0.7.4 — güncelleme sonrası proxy yeniden başlatma düzeltildi**
 
