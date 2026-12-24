@@ -251,6 +251,29 @@ async fn http_get(url: &str, etag: Option<&str>, max_bytes: usize) -> Result<Htt
     direct
 }
 
+/// Yönlendirmeleri izleyen indirme (GitHub varlıkları objects'e 302 verir).
+async fn download_follow(url: &str, max_bytes: usize) -> Result<HttpResult, String> {
+    let mut cur = url.to_string();
+    for _ in 0..6 {
+        let r = http_get(&cur, None, max_bytes).await?;
+        if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = r.header("location") {
+                let loc = loc.trim();
+                if loc.starts_with("http://") || loc.starts_with("https://") {
+                    cur = loc.to_string();
+                } else if let Some((host, _, _, _)) = util::split_url(&cur) {
+                    cur = format!("https://{host}{loc}");
+                } else {
+                    break;
+                }
+                continue;
+            }
+        }
+        return Ok(r);
+    }
+    Err("çok fazla yönlendirme".into())
+}
+
 // ------------------------------------------------------------ sürüm denetimi
 
 fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
@@ -387,7 +410,7 @@ pub async fn check_once(install: bool) -> Result<UpdateCheck, String> {
     if rel.asset.digest.is_none() {
         // Yayınla birlikte yüklenen .sha256 yan dosyası (API kotası gerekmez).
         let sha_url = format!("{}.sha256", rel.asset.url);
-        if let Ok(r) = http_get(&sha_url, None, 4096).await {
+        if let Ok(r) = download_follow(&sha_url, 4096).await {
             if r.status == 200 {
                 let txt = String::from_utf8_lossy(&r.body);
                 if let Some(tok) = txt.split_whitespace().next() {
@@ -400,29 +423,8 @@ pub async fn check_once(install: bool) -> Result<UpdateCheck, String> {
     }
     let asset_digest = rel.asset.digest.clone().or(sidecar_digest);
 
-    // İndir (GitHub varlık adresleri objects.githubusercontent.com'a
-    // yönlendirir; yönlendirmeleri izle).
-    let mut dl_url = rel.asset.url.clone();
-    let mut dl_opt: Option<HttpResult> = None;
-    for _ in 0..6 {
-        let r = http_get(&dl_url, None, 64 << 20).await?;
-        if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
-            if let Some(loc) = r.header("location") {
-                let loc = loc.trim();
-                if loc.starts_with("http://") || loc.starts_with("https://") {
-                    dl_url = loc.to_string();
-                } else if let Some((host, _, _, _)) = util::split_url(&dl_url) {
-                    dl_url = format!("https://{host}{loc}");
-                } else {
-                    break;
-                }
-                continue;
-            }
-        }
-        dl_opt = Some(r);
-        break;
-    }
-    let dl = dl_opt.ok_or("paket yönlendirmesi tamamlanamadı")?;
+    // İndir (GitHub varlık adresleri objects.githubusercontent.com'a yönlendirir).
+    let dl = download_follow(&rel.asset.url, 64 << 20).await?;
     if dl.status != 200 {
         return Err(format!("paket indirilemedi: HTTP {}", dl.status));
     }
