@@ -549,18 +549,20 @@ fn restart_running_proxy() {
     let _ = Command::new("systemctl").args(["reset-failed", "mebbypass-proxy.service"]).output();
     let xdg = format!("/run/user/{}", p.uid);
     let dbus = format!("unix:path=/run/user/{}/bus", p.uid);
-    let res = Command::new("systemd-run")
-        .args(["--quiet", "--collect", "--unit=mebbypass-proxy"])
+    let mut cmd = Command::new("systemd-run");
+    cmd.args(["--quiet", "--collect", "--unit=mebbypass-proxy"])
         .arg(format!("--uid={}", p.user))
-        .arg(format!("--gid={}", p.group))
-        .arg(format!("-p Environment=HOME={}", p.home))
-        .arg(format!("-p Environment=USER={}", p.user))
-        .arg(format!("-p Environment=XDG_RUNTIME_DIR={xdg}"))
-        .arg(format!("-p Environment=DBUS_SESSION_BUS_ADDRESS={dbus}"))
-        .arg(format!("-p WorkingDirectory={}", p.home))
-        .arg("/usr/bin/mebbypass")
-        .arg("--sistem")
-        .output();
+        .arg(format!("--gid={}", p.group));
+    for kv in [
+        format!("Environment=HOME={}", p.home),
+        format!("Environment=USER={}", p.user),
+        format!("Environment=XDG_RUNTIME_DIR={xdg}"),
+        format!("Environment=DBUS_SESSION_BUS_ADDRESS={dbus}"),
+        format!("WorkingDirectory={}", p.home),
+    ] {
+        cmd.arg("-p").arg(kv);
+    }
+    let res = cmd.arg("/usr/bin/mebbypass").arg("--sistem").output();
     match res {
         Ok(o) if o.status.success() => {
             let port_file = PathBuf::from(&p.home).join(".mebbypass/port");
