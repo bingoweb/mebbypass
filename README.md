@@ -2,7 +2,7 @@
 
 # 🛰️ mebbypass
 
-[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.7.10-blue)](#)
+[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.8.0-blue)](#)
 [![rust](https://img.shields.io/badge/Rust-1.80%2B-informational?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![platform](https://img.shields.io/badge/platform-Pardus%20ETAP%2023%20%7C%20Debian%2012-green)](#)
 [![arayüz](https://img.shields.io/badge/aray%C3%BCz-GTK3-purple)](#)
@@ -53,7 +53,7 @@ testi** (boş SNI, DoT, QUIC, ECH, IPv6…).
 ## 📦 Kurulum (.deb)
 
 ```bash
-sudo dpkg -i mebbypass_0.7.10-1_amd64.deb
+sudo dpkg -i mebbypass_0.8.0-1_amd64.deb
 sudo apt-get install -f   # eksik bağımlılık varsa tamamlar
 ```
 
@@ -137,6 +137,16 @@ bilgisayarlar en geç ~15 saniye içinde güncellenir. Günlük:
 `/var/log/mebbypass-guncelle.log`. Elle denetim: `sudo mebbypass --guncelle`.
 
 ## 🗒️ Sürüm notları
+
+**0.8.0 — VPS relay birincil yol**
+
+- `tunnel.json` içinde `"relay"` adresi tanımlıysa gizlilik kipindeki tüm HTTPS
+  trafiği artık önce bu relay üzerinden gider (uçtan uca TLS; Cloudflare WAF
+  siteleri, WebSocket ve HTTP/2 tarayıcıyla tam uyumlu). Relay açılamazsa
+  eskisi gibi Worker tüneline, gerekiyorsa fetch kipine düşülür.
+- `.workers.dev` adresleri de tünellemeden çıkarıldı; relay varken onlar da
+  VPS üzerinden ulaşılır.
+- Relay `BIND_ADDR` ortam değişkeniyle yalnız yerel adrese bağlanabilir.
 
 **0.7.10 — Derin denetim düzeltmeleri**
 

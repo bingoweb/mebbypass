@@ -413,8 +413,9 @@ async fn main() {
     let token = std::env::var("TUNNEL_TOKEN").unwrap_or_default();
     let key = tunnel_key(&token);
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);
-    let listener = TcpListener::bind(("0.0.0.0", port)).await.expect("dinlenemedi");
-    eprintln!("mebbypass-relay dinleniyor: 0.0.0.0:{port}");
+    let bind_addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0".into());
+    let listener = TcpListener::bind((bind_addr.as_str(), port)).await.expect("dinlenemedi");
+    eprintln!("mebbypass-relay dinleniyor: {bind_addr}:{port}");
     loop {
         match listener.accept().await {
             Ok((tcp, _)) => {

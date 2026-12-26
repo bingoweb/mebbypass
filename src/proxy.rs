@@ -260,12 +260,12 @@ async fn handle_connect(mut client: TcpStream, target: String, chunk: usize) {
     // doğrudan fetch kipine gider; diğerlerinde ham tünel denenir, Worker
     // hedefe bağlanamazsa (OpenFail ya da ilk veri gelmezse) otomatik olarak
     // fetch kipine geçilir. Site başına liste tutulmaz.
-    if port == 443 && tunnel::available() && tunnel::all_enabled() && !host.ends_with(".workers.dev") {
+    if port == 443 && tunnel::available() && tunnel::all_enabled() {
         let is_cf = ips.iter().any(|ip| tunnel::is_cloudflare_ip(*ip));
-        if is_cf && tunnel::relay_available() {
+        if tunnel::relay_available() {
             match tunnel::open_tunnel_relay(&host, port).await {
                 Ok(mut handle) => {
-                    util::log(&format!("relay: {host}:{port} Cloudflare dışı uçtan aktarılıyor"));
+                    util::log(&format!("relay: {host}:{port} VPS üzerinden aktarılıyor"));
                     if client
                         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                         .await
@@ -307,7 +307,7 @@ async fn handle_connect(mut client: TcpStream, target: String, chunk: usize) {
                 }
                 Err(e) => {
                     util::log(&format!(
-                        "relay açılamadı ({host}:{port}: {e}); Worker fetch kipine geçiliyor"
+                        "relay açılamadı ({host}:{port}: {e}); Worker tüneline geçiliyor"
                     ));
                 }
             }
