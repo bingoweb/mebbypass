@@ -141,7 +141,7 @@ bilgisayarlar en geç ~15 saniye içinde güncellenir. Günlük:
 **0.8.1 — VPS relay: Cloudflare adresleri için, karışık yol seçimi**
 
 - Cloudflare adreslerine giden trafik (Cloudflare WAF siteleri ve `.workers.dev`
-  dahl) önce VPS relay üzerinden uçtan uca TLS ile aktarılır. Diğer adresler
+  dahil) önce VPS relay üzerinden uçtan uca TLS ile aktarılır. Diğer adresler
   Worker ham tünelinden geçer; böylece Cloudflare'in çıkış IP'sinin engellendiği
   siteler de açık kalır.
 - Relay açılamazsa eski davranışa (Worker fetch kipi) düşülür.
