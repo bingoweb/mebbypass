@@ -159,7 +159,9 @@ async fn direct_ok(c: &Conf) -> bool {
             if let Ok(mut tls_s) =
                 tls::tls_connect(ip, port, &host, 0, 0, timeout, true, &["http/1.1"]).await
             {
-                if let Some(code) = http_status_over_tls(&mut tls_s, &host, &path).await {
+                if let Ok(Some(code)) =
+                    tokio::time::timeout(timeout, http_status_over_tls(&mut tls_s, &host, &path)).await
+                {
                     if (100..600).contains(&code) {
                         return true;
                     }
@@ -203,9 +205,9 @@ async fn proxy_ok(c: &Conf) -> bool {
     let Ok(mut tls_s) = tls::tls_on_stream(tcp, &host, true, &["http/1.1"], timeout).await else {
         return false;
     };
-    match http_status_over_tls(&mut tls_s, &host, &path).await {
-        Some(code) => (100..600).contains(&code),
-        None => false,
+    match tokio::time::timeout(timeout, http_status_over_tls(&mut tls_s, &host, &path)).await {
+        Ok(Some(code)) => (100..600).contains(&code),
+        _ => false,
     }
 }
 

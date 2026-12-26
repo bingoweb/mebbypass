@@ -2,7 +2,7 @@
 
 # 🛰️ mebbypass
 
-[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.7.9-blue)](#)
+[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.7.10-blue)](#)
 [![rust](https://img.shields.io/badge/Rust-1.80%2B-informational?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![platform](https://img.shields.io/badge/platform-Pardus%20ETAP%2023%20%7C%20Debian%2012-green)](#)
 [![arayüz](https://img.shields.io/badge/aray%C3%BCz-GTK3-purple)](#)
@@ -53,7 +53,7 @@ testi** (boş SNI, DoT, QUIC, ECH, IPv6…).
 ## 📦 Kurulum (.deb)
 
 ```bash
-sudo dpkg -i mebbypass_0.7.9-1_amd64.deb
+sudo dpkg -i mebbypass_0.7.10-1_amd64.deb
 sudo apt-get install -f   # eksik bağımlılık varsa tamamlar
 ```
 
@@ -137,6 +137,24 @@ bilgisayarlar en geç ~15 saniye içinde güncellenir. Günlük:
 `/var/log/mebbypass-guncelle.log`. Elle denetim: `sudo mebbypass --guncelle`.
 
 ## 🗒️ Sürüm notları
+
+**0.7.10 — Derin denetim düzeltmeleri**
+
+- Yarım gelen istek satırı artık `CONNECT` hedefini bölmüyor; satır sonu
+  görülene dek okunur.
+- Bırakılan ya da zaman aşımına uğrayan tünel/fetch akışları sunucu tarafında
+  kapatılır (kanalda biriken ölü akış kalmıyor).
+- fetch kipinde 204/1xx yanıtlarına `Content-Length` eklenmiyor, HEAD/304
+  uzunluğu korunuyor, gövde akışına boşta kalma zaman aşımı ve istek gövdesine
+  16 MB sınırı geldi.
+- `Expect: 100-continue`ya doğrudan nihai yanıt veren sunucularda yanıt iki kez
+  okunmuyor; bozuk chunk boyu taşması kapatıldı.
+- Koruma nöbetçisi prob okumalarına zaman aşımı eklendi; güncelleyici birden
+  çok kullanıcılı makinede proxy portunu bulabiliyor.
+- Worker: aynı `sid` ile ikinci OPEN eski akışı ezmiyor, bozuk OPEN paketi tüm
+  tüneli kapatmıyor, 16 MB üstü paket reddediliyor.
+- Paket kaldırılırken asıl kullanıcıların otomatik başlatma dosyaları ve
+  ayarları da temizleniyor (dpkg root evine bakıyordu).
 
 **0.7.9 — Güncelleyici yeniden deneme düzeltmesi**
 

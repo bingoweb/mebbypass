@@ -125,6 +125,10 @@ async fn dur_command(args: Vec<String>) {
                     cmd.stderr(std::process::Stdio::from(f2));
                 }
             }
+            // Önceki çalıştırmadan kalan port dosyası bekleme döngüsünü
+            // yanıltmasın.
+            let _ = std::fs::remove_file(util::port_file());
+            let _ = std::fs::remove_file(util::pid_file());
             let child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {

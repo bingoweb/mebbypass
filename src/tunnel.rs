@@ -314,6 +314,15 @@ impl HandleReceiver {
     }
 }
 
+/// Akış yarı yolda bırakılsa bile (erken dönüş, zaman aşımı, hata) sunucu
+/// tarafındaki akışın kapanmasını sağlar; aksi hâlde tünel akışı ve hedef
+/// bağlantı kanal kapanana dek açık kalır.
+impl Drop for HandleReceiver {
+    fn drop(&mut self) {
+        self.sender.close_now();
+    }
+}
+
 impl HandleSender {
     pub fn close_now(&self) {
         if !self.closed.swap(true, Ordering::SeqCst) {
@@ -452,7 +461,12 @@ impl Channel {
 }
 
 async fn ws_connect_ep(ep: &Endpoint, token: &str) -> Result<Arc<Channel>, String> {
-    let addr = format!("{}:{}", ep.host, ep.port);
+    let host_for_url = if ep.host.contains(':') && !ep.host.starts_with('[') {
+        format!("[{}]", ep.host)
+    } else {
+        ep.host.clone()
+    };
+    let addr = format!("{}:{}", host_for_url, ep.port);
     let tcp = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
         Ok(Ok(t)) => t,
         Ok(Err(e)) => return Err(format!("tünel TCP: {e}")),
@@ -469,7 +483,7 @@ async fn ws_connect_ep(ep: &Endpoint, token: &str) -> Result<Arc<Channel>, Strin
         let _ = tcp.set_nodelay(true);
         Box::new(tcp)
     };
-    let url = format!("ws://{}:{}{}", ep.host, ep.port, ep.path);
+    let url = format!("ws://{}:{}{}", host_for_url, ep.port, ep.path);
     let ws = match tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::client_async(url, stream)).await {
         Ok(Ok((ws, _resp))) => ws,
         Ok(Err(e)) => return Err(format!("tünel el sıkışması: {e}")),
@@ -871,10 +885,14 @@ pub async fn fetch_request(
             }
         }
     };
-    match tokio::time::timeout(timeout, res).await {
+    let out = match tokio::time::timeout(timeout, res).await {
         Ok(r) => r,
         Err(_) => Err("fetch yanıtı zaman aşımı".into()),
+    };
+    if out.is_err() {
+        sender.close_now();
     }
+    out
 }
 
 // ------------------------------------------------------- tarayıcı köprüsü

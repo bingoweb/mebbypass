@@ -19,7 +19,6 @@ use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 
-use crate::sni;
 use crate::tls;
 use crate::tunnel;
 use crate::util::{self, find_sub, is_domain_blocked_page, TtlMap, BUF_SIZE};
@@ -505,7 +504,7 @@ where
                 }
             }
         }
-        let mut remaining = size + 2;
+        let mut remaining = size.checked_add(2).ok_or("chunk boyu çok büyük")?;
         while remaining > 0 {
             let part = reader.read_some(remaining.min(BUF_SIZE)).await?;
             writer.send(&part).await?;
@@ -659,6 +658,10 @@ pub async fn serve_fronted(client: TcpStream, host: &str, ips: &[IpAddr], sni_na
         }
         req_head.extend_from_slice(b"\r\n\r\n");
 
+        // Expect: 100-continue'da üst sunucu 100 yerine doğrudan nihai yanıt
+        // döndürürse o yanıt burada tüketilir; aşağıdaki başlık okuması onu
+        // ikinci kez beklemeden kullanır.
+        let mut preloaded: Option<Vec<u8>> = None;
         let send_res: Result<(), String> = async {
             if expect_cont {
                 upc.send(&req_head).await?;
@@ -672,6 +675,7 @@ pub async fn serve_fronted(client: TcpStream, host: &str, ips: &[IpAddr], sni_na
                         .and_then(|s| s.parse::<u16>().ok())
                         .unwrap_or(0);
                     if code != 100 {
+                        preloaded = Some(ih);
                         break;
                     }
                 }
@@ -695,12 +699,15 @@ pub async fn serve_fronted(client: TcpStream, host: &str, ips: &[IpAddr], sni_na
         let mut status: u16 = 0;
         let mut resp_hdrs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         loop {
-            let rhead = match upc.read_until(b"\r\n\r\n", 65536).await {
-                Ok(h) => h,
-                Err(_) => {
-                    status = 0;
-                    break;
-                }
+            let (rhead, already_sent) = match preloaded.take() {
+                Some(h) => (h, true),
+                None => match upc.read_until(b"\r\n\r\n", 65536).await {
+                    Ok(h) => (h, false),
+                    Err(_) => {
+                        status = 0;
+                        break;
+                    }
+                },
             };
             let rtext = rhead.strip_suffix(b"\r\n\r\n").unwrap_or(&rhead);
             let rlines: Vec<&[u8]> = rtext.split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l)).collect();
@@ -711,12 +718,12 @@ pub async fn serve_fronted(client: TcpStream, host: &str, ips: &[IpAddr], sni_na
                 .and_then(|s| s.parse::<u16>().ok())
                 .unwrap_or(0);
             if (100..200).contains(&status) && status != 101 {
-                if ctls.send(&rhead).await.is_err() {
+                if !already_sent && ctls.send(&rhead).await.is_err() {
                     break;
                 }
                 continue;
             }
-            if ctls.send(&rhead).await.is_err() {
+            if !already_sent && ctls.send(&rhead).await.is_err() {
                 status = 0;
                 break;
             }
@@ -863,6 +870,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
     }
 }
 
+/// fetch kipinde toplanacak istek gövdesinin üst sınırı (Worker da 16 MB kabul eder).
+const MAX_FETCH_REQ: usize = 16 * 1024 * 1024;
+
 pub async fn serve_fetch<S>(client: S, host: &str)
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -888,6 +898,7 @@ where
             .unwrap_or(0);
         // İstek gövdesini topla (fetch kipi gövdeyi Worker'a toplu gönderir).
         let mut body: Vec<u8> = Vec::new();
+        let mut too_big = false;
         if req_chunked {
             loop {
                 let line = match ctls.read_until(b"\r\n", 8192).await {
@@ -909,6 +920,10 @@ where
                     }
                     break;
                 }
+                if body.len().saturating_add(size) > MAX_FETCH_REQ {
+                    too_big = true;
+                    break;
+                }
                 let mut got = 0usize;
                 while got < size {
                     match ctls.read_some(size - got).await {
@@ -922,16 +937,26 @@ where
                 let _ = ctls.read_until(b"\r\n", 8192).await;
             }
         } else if clen > 0 {
-            let mut remaining = clen;
-            while remaining > 0 {
-                match ctls.read_some(remaining.min(BUF_SIZE)).await {
-                    Ok(p) => {
-                        remaining -= p.len();
-                        body.extend_from_slice(&p);
+            if clen > MAX_FETCH_REQ {
+                too_big = true;
+            } else {
+                let mut remaining = clen;
+                while remaining > 0 {
+                    match ctls.read_some(remaining.min(BUF_SIZE)).await {
+                        Ok(p) => {
+                            remaining -= p.len();
+                            body.extend_from_slice(&p);
+                        }
+                        Err(_) => break,
                     }
-                    Err(_) => break,
                 }
             }
+        }
+        if too_big {
+            let _ = ctls
+                .send(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            break;
         }
         if upgrade {
             let _ = ctls
@@ -963,14 +988,26 @@ where
                 let reason = status_text(status);
                 out.extend_from_slice(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes());
                 let no_body = method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status);
+                let keep_clen = method == "HEAD" || status == 304;
+                let mut has_clen = false;
                 for (k, v) in &resp.headers {
-                    if FETCH_DROP_RESP_HEADERS.contains(&k.to_ascii_lowercase().as_str()) {
+                    let kl = k.to_ascii_lowercase();
+                    if kl == "content-length" && keep_clen {
+                        has_clen = true;
+                        out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+                        continue;
+                    }
+                    if FETCH_DROP_RESP_HEADERS.contains(&kl.as_str()) {
                         continue;
                     }
                     out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
                 }
                 if no_body {
-                    out.extend_from_slice(b"Content-Length: 0\r\n");
+                    // 204 ve 1xx yanıtlarda Content-Length bulunmamalı; HEAD'de
+                    // üst sunucunun uzunluğu korunur, yoksa 0 yazılır.
+                    if method == "HEAD" && !has_clen {
+                        out.extend_from_slice(b"Content-Length: 0\r\n");
+                    }
                     if client_close {
                         out.extend_from_slice(b"Connection: close\r\n");
                     }
@@ -992,7 +1029,7 @@ where
                 }
                 let mut bad = false;
                 loop {
-                    match resp.next_chunk(None).await {
+                    match resp.next_chunk(Some(IDLE_TIMEOUT)).await {
                         Ok(chunk) if chunk.is_empty() => break,
                         Ok(chunk) => {
                             if use_chunked {

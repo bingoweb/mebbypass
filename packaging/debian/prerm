@@ -10,8 +10,25 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
 
     pkill -f "/usr/bin/mebbypass --sistem" 2>/dev/null || true
 
-    # Otomatik başlatma birimleri paketle birlikte kaldırılmalı; aksi hâlde
-    # paket silindikten sonra her açılışta var olmayan bir komut çalışır.
+    # Otomatik başlatma birimleri ve kullanıcı ayarları paketle birlikte
+    # kaldırılmalı. dpkg root olarak çalıştığı için $HOME root'un evidir; asıl
+    # kullanıcılar /home altındadır, onları ayrı ayrı ele al.
+    for h in /home/*; do
+        [ -d "$h" ] || continue
+        u=$(basename "$h")
+        id "$u" >/dev/null 2>&1 || continue
+        uid=$(id -u "$u" 2>/dev/null || true)
+        if command -v systemctl >/dev/null 2>&1 && [ -n "$uid" ]; then
+            runuser -u "$u" -- env HOME="$h" USER="$u" \
+                XDG_RUNTIME_DIR="/run/user/$uid" \
+                DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+                systemctl --user disable --now mebbypass.service >/dev/null 2>&1 || true
+        fi
+        rm -f "$h/.config/systemd/user/mebbypass.service" \
+              "$h/.config/autostart/mebbypass-autostart.desktop" \
+              "$h/.mebbypass/mebbypass.lock" \
+              "$h/.mebbypass/mebbypass.pid" 2>/dev/null || true
+    done
     if command -v systemctl >/dev/null 2>&1; then
         systemctl --user disable --now mebbypass.service >/dev/null 2>&1 || true
     fi
@@ -45,6 +62,20 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     fi
 
     if [ -x /usr/bin/mebbypass ]; then
+        # Kullanıcı ayarlarını (gsettings/Firefox, ~/.profile, ~/.bashrc) her
+        # kullanıcı için geri al; root olarak çalışmak root'un dosyalarını
+        # temizler, asıl kullanıcılar /home altındadır.
+        for h in /home/*; do
+            [ -d "$h" ] || continue
+            u=$(basename "$h")
+            id "$u" >/dev/null 2>&1 || continue
+            [ -d "$h/.mebbypass" ] || [ -f "$h/.config/autostart/mebbypass-autostart.desktop" ] || continue
+            uid=$(id -u "$u" 2>/dev/null || true)
+            runuser -u "$u" -- env HOME="$h" USER="$u" \
+                XDG_RUNTIME_DIR="/run/user/$uid" \
+                DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+                /usr/bin/mebbypass --geri-al >/dev/null 2>&1 || true
+        done
         /usr/bin/mebbypass --geri-al >/dev/null 2>&1 || true
     fi
 fi

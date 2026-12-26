@@ -29,6 +29,7 @@ const T_FETCH = 4;
 const T_ENDREQ = 5;
 const T_RESPHEAD = 6;
 const MAX_FETCH_BODY = 16 * 1024 * 1024;
+const MAX_PACKET = 16 * 1024 * 1024;
 
 function text(body, status = 200) {
   return new Response(body, {
@@ -301,7 +302,9 @@ export default {
 
     const handlePacket = async (ptype, sid, payload) => {
       if (ptype === T_OPEN) {
-        const target = JSON.parse(new TextDecoder().decode(payload));
+        if (streams.has(sid) || fetchReqs.has(sid)) { closeStream(sid); return; }
+        let target;
+        try { target = JSON.parse(new TextDecoder().decode(payload)); } catch (e) { closeStream(sid); return; }
         openStream(sid, String(target.host || "").trim(), parseInt(target.port, 10));
       } else if (ptype === T_FETCH) {
         let meta;
@@ -373,6 +376,7 @@ export default {
             const ptype = rx[0];
             const sid = (rx[1] << 8) | rx[2];
             const len = ((rx[3] << 24) | (rx[4] << 16) | (rx[5] << 8) | rx[6]) >>> 0;
+            if (len > MAX_PACKET) { closeAll(); return; }
             if (rx.length < 7 + len) break;
             const payload = rx.slice(7, 7 + len);
             rx = rx.subarray(7 + len);

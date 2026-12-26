@@ -184,7 +184,9 @@ fn find_proxy_port() -> Option<u16> {
     let rd = fs::read_dir("/home").ok()?;
     for e in rd.flatten() {
         let dir = e.path().join(".mebbypass");
-        let port = fs::read_to_string(dir.join("port")).ok()?.trim().parse::<u16>().ok()?;
+        let Some(port) = fs::read_to_string(dir.join("port")).ok().and_then(|s| s.trim().parse::<u16>().ok()) else {
+            continue;
+        };
         let pid = fs::read_to_string(dir.join("mebbypass.pid"))
             .ok()
             .and_then(|s| s.trim().parse::<i32>().ok())

@@ -165,11 +165,27 @@ impl Server {
 // --------------------------------------------------------------- istemci akışı
 
 pub async fn handle_client(mut client: TcpStream, chunk: usize) {
+    // İstek satırı TCP'ye parça parça gelebilir; "\r\n" görülene dek oku ki
+    // CONNECT hedefi yarım kalmasın.
     let mut first = vec![0u8; util::BUF_SIZE];
-    let n = match tokio::time::timeout(util::CLIENT_FIRST_TIMEOUT, client.read(&mut first)).await {
-        Ok(Ok(n)) if n > 0 => n,
-        _ => return,
-    };
+    let mut n = 0usize;
+    let read_ok = tokio::time::timeout(util::CLIENT_FIRST_TIMEOUT, async {
+        loop {
+            match client.read(&mut first[n..]).await {
+                Ok(0) | Err(_) => return false,
+                Ok(k) => {
+                    n += k;
+                    if util::find_sub(&first[..n], b"\r\n").is_some() || n >= util::BUF_SIZE {
+                        return true;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    if !matches!(read_ok, Ok(true)) || n == 0 {
+        return;
+    }
     first.truncate(n);
     if first.starts_with(b"CONNECT ") {
         let target = first
