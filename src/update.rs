@@ -27,6 +27,7 @@ const FEED_URL: &str = "https://github.com/bingoweb/mebbypass/releases.atom";
 const STATE_DIR: &str = "/var/lib/mebbypass-update";
 const LOG_FILE: &str = "/var/log/mebbypass-guncelle.log";
 const ETAG_FILE: &str = "/var/lib/mebbypass-update/etag-atom";
+const KNOWN_TAG_FILE: &str = "/var/lib/mebbypass-update/last-tag";
 const POLL_OK_SECS: u64 = 15;
 const POLL_ERR_SECS: u64 = 60;
 const POLL_RATE_LIMIT_SECS: u64 = 600;
@@ -66,6 +67,15 @@ fn read_etag() -> Option<String> {
 fn write_etag(etag: &str) {
     ensure_state_dir();
     let _ = fs::write(ETAG_FILE, etag);
+}
+
+fn read_known_tag() -> Option<String> {
+    fs::read_to_string(KNOWN_TAG_FILE).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn write_known_tag(tag: &str) {
+    ensure_state_dir();
+    let _ = fs::write(KNOWN_TAG_FILE, tag);
 }
 
 // ------------------------------------------------------------ HTTP istemcisi
@@ -342,7 +352,10 @@ async fn latest_tag_feed() -> Result<Option<String>, String> {
         }
     }
     if res.status == 304 {
-        return Ok(None);
+        // Akış değişmedi; son görülen sürüm etiketi hâlâ geçerli. Kurulum
+        // önceki denemede başarısız olduysa (ör. paket henüz yüklenmemişti)
+        // aynı sürüm yeniden denenir.
+        return Ok(read_known_tag());
     }
     if res.status != 200 {
         return Err(format!("GitHub akışı HTTP {}", res.status));
@@ -358,6 +371,7 @@ async fn latest_tag_feed() -> Result<Option<String>, String> {
             .collect();
         let tag = tag.trim_start_matches(['v', 'V']).trim().to_string();
         if !tag.is_empty() {
+            write_known_tag(&tag);
             return Ok(Some(tag));
         }
     }

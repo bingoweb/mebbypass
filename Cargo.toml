@@ -1,6 +1,6 @@
 [package]
 name = "mebbypass"
-version = "0.7.8"
+version = "0.7.9"
 edition = "2021"
 license = "MIT"
 description = "MEB/f@tih okul ağı filtrelerini aşan yerel HTTP proxy (Rust)"
