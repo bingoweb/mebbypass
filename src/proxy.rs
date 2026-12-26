@@ -246,6 +246,56 @@ async fn handle_connect(mut client: TcpStream, target: String, chunk: usize) {
     // fetch kipine geçilir. Site başına liste tutulmaz.
     if port == 443 && tunnel::available() && tunnel::all_enabled() && !host.ends_with(".workers.dev") {
         let is_cf = ips.iter().any(|ip| tunnel::is_cloudflare_ip(*ip));
+        if is_cf && tunnel::relay_available() {
+            match tunnel::open_tunnel_relay(&host, port).await {
+                Ok(mut handle) => {
+                    util::log(&format!("relay: {host}:{port} Cloudflare dışı uçtan aktarılıyor"));
+                    if client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let first_flight = read_first_tls_record(&mut client).await;
+                    if first_flight.is_empty() {
+                        return;
+                    }
+                    if handle.send(&first_flight).await.is_err() {
+                        util::log(&format!(
+                            "relay hedefe yazılamadı ({host}); fetch kipine geçiliyor"
+                        ));
+                        fronting::serve_fetch(
+                            fronting::PrefixedStream::new(first_flight, client),
+                            &host,
+                        )
+                        .await;
+                        return;
+                    }
+                    match handle.recv(Some(Duration::from_secs(8))).await {
+                        Ok(data) if !data.is_empty() => {
+                            tunnel::bridge_with_first(client, handle, &data).await;
+                        }
+                        _ => {
+                            util::log(&format!(
+                                "relay hedefe ulaşamadı ({host}); fetch kipine geçiliyor"
+                            ));
+                            fronting::serve_fetch(
+                                fronting::PrefixedStream::new(first_flight, client),
+                                &host,
+                            )
+                            .await;
+                        }
+                    }
+                    return;
+                }
+                Err(e) => {
+                    util::log(&format!(
+                        "relay açılamadı ({host}:{port}: {e}); Worker fetch kipine geçiliyor"
+                    ));
+                }
+            }
+        }
         if is_cf {
             util::log(&format!(
                 "fetch kipi: {host}:{port} Cloudflare adresinde; Worker fetch() üzerinden aktarılıyor"

@@ -1,0 +1,21 @@
+# mebbypass-relay: Cloudflare adreslerine uçtan uca TLS ile bağlanan uç.
+# Uygulama adı Fly.io hesabında benzersiz olmalı; deploy:
+#   flyctl launch --copy-config --name mebbypass-relay-<sonek> --no-deploy
+#   flyctl secrets set TUNNEL_TOKEN=...
+#   flyctl deploy --remote-only
+app = "mebbypass-relay-taylansoylu"
+primary_region = "fra"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = false
+  auto_start_machines = true
+  min_machines_running = 1
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

@@ -65,13 +65,23 @@ pub struct Conf {
     pub endpoints: Vec<Endpoint>,
     pub token: String,
     pub all: bool,
+    /// Cloudflare adreslerine uçtan uca TLS ile bağlanan Cloudflare dışı relay (isteğe bağlı).
+    pub relay: Option<Endpoint>,
+}
+
+fn env_relay(token: &str) -> Option<Endpoint> {
+    let u = std::env::var("MEBBYPASS_RELAY_URL").ok()?;
+    if u.trim().is_empty() {
+        return None;
+    }
+    parse_endpoint(&u, token).ok()
 }
 
 pub fn parse_conf() -> Result<Conf, String> {
     if let Ok(env_url) = std::env::var("MEBBYPASS_TUNNEL_URL") {
         if !env_url.trim().is_empty() {
             let ep = parse_endpoint(&env_url, "")?;
-            return Ok(Conf { endpoints: vec![ep], token: String::new(), all: true });
+            return Ok(Conf { endpoints: vec![ep], token: String::new(), all: true, relay: env_relay("") });
         }
     }
     let path = util::state_dir().join("tunnel.json");
@@ -106,7 +116,18 @@ pub fn parse_conf() -> Result<Conf, String> {
     if endpoints.is_empty() {
         return Err("tünel adresi geçersiz".into());
     }
-    Ok(Conf { endpoints, token, all })
+    let relay = env_relay(&token).or_else(|| {
+        v.get("relay")
+            .and_then(|r| r.as_str())
+            .filter(|r| !r.trim().is_empty())
+            .and_then(|r| parse_endpoint(r, &token).ok())
+    });
+    Ok(Conf { endpoints, token, all, relay })
+}
+
+/// Cloudflare dışı relay yapılandırılmış mı?
+pub fn relay_available() -> bool {
+    parse_conf().map(|c| c.relay.is_some()).unwrap_or(false)
 }
 
 fn parse_endpoint(url: &str, top_token: &str) -> Result<Endpoint, String> {
@@ -548,10 +569,15 @@ async fn ws_connect_ep(ep: &Endpoint, token: &str) -> Result<Arc<Channel>, Strin
     Ok(channel)
 }
 
-async fn new_channel() -> Result<Arc<Channel>, String> {
+async fn new_channel(use_relay: bool) -> Result<Arc<Channel>, String> {
     let conf = parse_conf()?;
+    let endpoints: Vec<Endpoint> = if use_relay {
+        vec![conf.relay.clone().ok_or("relay yapılandırılmamış")?]
+    } else {
+        conf.endpoints.clone()
+    };
     let mut last = String::from("tünel açılamadı");
-    for ep in &conf.endpoints {
+    for ep in &endpoints {
         match ws_connect_ep(ep, &conf.token).await {
             Ok(ch) => return Ok(ch),
             Err(e) => {
@@ -565,6 +591,16 @@ async fn new_channel() -> Result<Arc<Channel>, String> {
 
 static POOL: LazyLock<tokio::sync::Mutex<Vec<Arc<Channel>>>> =
     LazyLock::new(|| tokio::sync::Mutex::new(Vec::new()));
+static RELAY_POOL: LazyLock<tokio::sync::Mutex<Vec<Arc<Channel>>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(Vec::new()));
+
+fn pool_for(use_relay: bool) -> &'static tokio::sync::Mutex<Vec<Arc<Channel>>> {
+    if use_relay {
+        &RELAY_POOL
+    } else {
+        &POOL
+    }
+}
 
 /// Havuzdaki ölü ve boşalmış emekli kanalları ayıklar; kapatılacakları döndürür.
 fn prune_pool(pool: &mut Vec<Arc<Channel>>) -> Vec<Arc<Channel>> {
@@ -585,8 +621,9 @@ fn prune_pool(pool: &mut Vec<Arc<Channel>>) -> Vec<Arc<Channel>> {
 /// Tüm akışlar (ham TCP OPEN ve fetch) için kanal seçer; alt istek kotası
 /// dolan kanalı emekliye ayırıp yeni bir WebSocket oturumu (yeni Worker
 /// çağrısı, taze 50 alt istek hakkı) açar. Akış kilit altında kaydedilir.
-async fn pick_channel_slot() -> Result<(Arc<Channel>, u16, mpsc::UnboundedReceiver<StreamEvent>), String> {
-    let mut pool = POOL.lock().await;
+async fn pick_channel_slot(use_relay: bool) -> Result<(Arc<Channel>, u16, mpsc::UnboundedReceiver<StreamEvent>), String> {
+    let pool_mutex = pool_for(use_relay);
+    let mut pool = pool_mutex.lock().await;
     let to_close = prune_pool(&mut pool);
     if let Some(c) = pool.iter().find(|c| {
         !c.fetch_retired.load(Ordering::Relaxed)
@@ -608,13 +645,13 @@ async fn pick_channel_slot() -> Result<(Arc<Channel>, u16, mpsc::UnboundedReceiv
         return Ok((out, sid, rx));
     }
     drop(pool);
-    let ch = new_channel().await?;
+    let ch = new_channel(use_relay).await?;
     ch.fetch_count.store(1, Ordering::SeqCst);
     if SUBREQ_LIMIT_PER_CHANNEL <= 1 {
         ch.fetch_retired.store(true, Ordering::SeqCst);
     }
     let (sid, rx) = ch.register();
-    let mut pool = POOL.lock().await;
+    let mut pool = pool_mutex.lock().await;
     pool.push(ch.clone());
     drop(pool);
     for old in to_close {
@@ -625,11 +662,11 @@ async fn pick_channel_slot() -> Result<(Arc<Channel>, u16, mpsc::UnboundedReceiv
 
 /// Hedef için ham TCP tünel akışı açar; Worker hedefe bağlanamazsa
 /// OpenError::Rejected döner (çağıran otomatik fetch kipine geçer).
-pub async fn open_tunnel(host: &str, port: u16) -> Result<Handle, OpenError> {
+async fn open_tunnel_on(host: &str, port: u16, use_relay: bool) -> Result<Handle, OpenError> {
     let mut last = String::from("tünel açılamadı");
     let payload = serde_json::json!({"host": host, "port": port}).to_string();
     for _ in 0..2 {
-        match pick_channel_slot().await {
+        match pick_channel_slot(use_relay).await {
             Ok((ch, sid, rx)) => {
                 if let Err(e) = ch.send_packet(T_OPEN, sid, payload.as_bytes()).await {
                     ch.remove(sid);
@@ -649,6 +686,16 @@ pub async fn open_tunnel(host: &str, port: u16) -> Result<Handle, OpenError> {
         }
     }
     Err(OpenError::Tunnel(last))
+}
+
+/// Hedef için ham TCP tünel akışı açar (Worker uçları).
+pub async fn open_tunnel(host: &str, port: u16) -> Result<Handle, OpenError> {
+    open_tunnel_on(host, port, false).await
+}
+
+/// Cloudflare adreslerine relay üzerinden ham TCP akışı açar.
+pub async fn open_tunnel_relay(host: &str, port: u16) -> Result<Handle, OpenError> {
+    open_tunnel_on(host, port, true).await
 }
 
 // ------------------------------------------------------- tünel üzerinden TLS
@@ -785,7 +832,7 @@ pub async fn fetch_request(
     if body.len() > MAX_FETCH_BODY {
         return Err("istek gövdesi çok büyük".into());
     }
-    let (ch, sid, mut rx) = pick_channel_slot().await?;
+    let (ch, sid, mut rx) = pick_channel_slot(false).await?;
     let sender = HandleSender { channel: ch.clone(), sid, closed: Arc::new(AtomicBool::new(false)) };
     let meta = serde_json::json!({
         "method": method,
