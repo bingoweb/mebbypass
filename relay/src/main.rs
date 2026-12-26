@@ -128,47 +128,53 @@ impl Conn {
 
 struct StreamEntry {
     tx: mpsc::UnboundedSender<Vec<u8>>,
-    reader: tokio::task::JoinHandle<()>,
+    task: tokio::task::JoinHandle<()>,
+    id: u64,
 }
 
-async fn open_stream(
+/// Yalnızca bu akışa ait kaydı siler; aynı sid bu arada yeniden açıldıysa
+/// yeni akışın kaydına dokunmaz.
+fn cleanup_stream(streams: &StdMutex<HashMap<u16, StreamEntry>>, sid: u16, id: u64) {
+    let mut g = streams.lock().unwrap_or_else(|e| e.into_inner());
+    if g.get(&sid).map(|e| e.id == id).unwrap_or(false) {
+        g.remove(&sid);
+    }
+}
+
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' || c == ':')
+}
+
+async fn open_and_pump(
     conn: Arc<Conn>,
     streams: Arc<StdMutex<HashMap<u16, StreamEntry>>>,
     sid: u16,
+    id: u64,
     host: String,
     port: u16,
+    mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
 ) {
-    if host.is_empty()
-        || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' || c == ':')
-        || port == 0
-    {
-        conn.fail_open(sid, "hedef gecersiz").await;
-        return;
-    }
-    let too_many = {
-        let g = streams.lock().unwrap_or_else(|e| e.into_inner());
-        g.len() >= MAX_STREAMS
-    };
-    if too_many {
-        conn.fail_open(sid, "cok fazla akis").await;
-        return;
-    }
     let res = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host.as_str(), port))).await;
     let socket = match res {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
+            cleanup_stream(&streams, sid, id);
             conn.fail_open(sid, &format!("baglanti hatasi: {e}")).await;
             return;
         }
         Err(_) => {
+            cleanup_stream(&streams, sid, id);
             conn.fail_open(sid, "baglanti zaman asimi").await;
             return;
         }
     };
     let _ = socket.set_nodelay(true);
     let (mut rd, mut wr) = socket.into_split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    tokio::spawn(async move {
+    let writer = tokio::spawn(async move {
         while let Some(data) = rx.recv().await {
             if wr.write_all(&data).await.is_err() {
                 break;
@@ -177,35 +183,16 @@ async fn open_stream(
         let _ = wr.shutdown().await;
     });
     conn.send_packet(T_OPENOK, sid, &[]).await;
-    let conn_r = conn.clone();
-    let streams_r = streams.clone();
-    let reader = tokio::spawn(async move {
-        let mut buf = [0u8; 32768];
-        loop {
-            match rd.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => conn_r.send_packet(T_DATA, sid, &buf[..n]).await,
-            }
+    let mut buf = [0u8; 32768];
+    loop {
+        match rd.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => conn.send_packet(T_DATA, sid, &buf[..n]).await,
         }
-        {
-            let mut g = streams_r.lock().unwrap_or_else(|e| e.into_inner());
-            g.remove(&sid);
-        }
-        conn_r.send_packet(T_CLOSE, sid, &[]).await;
-    });
-    let duplicate = {
-        let g = streams.lock().unwrap_or_else(|e| e.into_inner());
-        g.contains_key(&sid)
-    };
-    if duplicate {
-        reader.abort();
-        conn.fail_open(sid, "sid kullanimda").await;
-        return;
     }
-    {
-        let mut g = streams.lock().unwrap_or_else(|e| e.into_inner());
-        g.insert(sid, StreamEntry { tx, reader });
-    }
+    writer.abort();
+    cleanup_stream(&streams, sid, id);
+    conn.send_packet(T_CLOSE, sid, &[]).await;
 }
 
 async fn run_ws<S>(ws: tokio_tungstenite::WebSocketStream<S>, key: [u8; 32])
@@ -245,12 +232,29 @@ where
     let conn = Arc::new(Conn { enc: Mutex::new(enc), out: out_tx.clone(), closed: AtomicBool::new(false) });
     let streams: Arc<StdMutex<HashMap<u16, StreamEntry>>> = Arc::new(StdMutex::new(HashMap::new()));
     let mut rxbuf: Vec<u8> = Vec::new();
+    let mut next_id: u64 = 0;
+    // Ölü istemcileri ve Fly/Cloudflare ara proxy'lerinin boşta kapatmasını önler.
+    let mut hb = tokio::time::interval(Duration::from_secs(25));
+    hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    hb.tick().await;
+    let mut last_rx = tokio::time::Instant::now();
+    const MAX_PACKET: usize = 16 << 20;
 
     loop {
-        let msg = match read.next().await {
-            Some(Ok(m)) => m,
-            _ => break,
+        let msg = tokio::select! {
+            _ = hb.tick() => {
+                if last_rx.elapsed() > Duration::from_secs(180) {
+                    break;
+                }
+                let _ = conn.out.send(Message::Ping(Bytes::new()));
+                continue;
+            }
+            m = read.next() => match m {
+                Some(Ok(m)) => m,
+                _ => break,
+            },
         };
+        last_rx = tokio::time::Instant::now();
         match msg {
             Message::Binary(data) => {
                 if data.len() < 2 {
@@ -272,6 +276,9 @@ where
                     let ptype = rxbuf[0];
                     let sid = u16::from_be_bytes([rxbuf[1], rxbuf[2]]);
                     let len = u32::from_be_bytes([rxbuf[3], rxbuf[4], rxbuf[5], rxbuf[6]]) as usize;
+                    if len > MAX_PACKET {
+                        break;
+                    }
                     if rxbuf.len() < 7 + len {
                         break;
                     }
@@ -281,20 +288,45 @@ where
                         T_OPEN => {
                             let ok = serde_json::from_slice::<serde_json::Value>(&payload).ok().and_then(|v| {
                                 let host = v.get("host").and_then(|h| h.as_str()).unwrap_or("").trim().to_string();
-                                let port = v.get("port").and_then(|p| p.as_u64()).unwrap_or(0) as u16;
-                                if port > 0 { Some((host, port)) } else { None }
+                                let port = v.get("port").and_then(|p| p.as_u64()).unwrap_or(0);
+                                if (1..=65535).contains(&port) && valid_host(&host) {
+                                    Some((host, port as u16))
+                                } else {
+                                    None
+                                }
                             });
-                            match ok {
-                                Some((host, port)) => {
-                                    tokio::spawn(open_stream(
+                            let Some((host, port)) = ok else {
+                                conn.fail_open(sid, "OPEN gecersiz").await;
+                                continue;
+                            };
+                            // Kayıt, OPENOK gönderilmeden önce (awaitsiz) eklenir; istemci
+                            // yanıtı alır almaz DATA gönderebilir. Kilit spawn sonrası
+                            // bırakılır; görev bu arada çalışamaz, yarış oluşmaz.
+                            let reject: Option<&'static str> = {
+                                let mut g = streams.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.contains_key(&sid) {
+                                    Some("sid kullanimda")
+                                } else if g.len() >= MAX_STREAMS {
+                                    Some("cok fazla akis")
+                                } else {
+                                    let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                                    next_id += 1;
+                                    let id = next_id;
+                                    let task = tokio::spawn(open_and_pump(
                                         conn.clone(),
                                         streams.clone(),
                                         sid,
+                                        id,
                                         host,
                                         port,
+                                        rx,
                                     ));
+                                    g.insert(sid, StreamEntry { tx, task, id });
+                                    None
                                 }
-                                None => conn.fail_open(sid, "OPEN gecersiz").await,
+                            };
+                            if let Some(why) = reject {
+                                conn.fail_open(sid, why).await;
                             }
                         }
                         T_DATA => {
@@ -314,7 +346,7 @@ where
                                 g.remove(&sid)
                             };
                             if let Some(e) = entry {
-                                e.reader.abort();
+                                e.task.abort();
                             }
                         }
                         _ => {}
@@ -334,7 +366,7 @@ where
         g.drain().map(|(_, e)| e).collect()
     };
     for e in drained {
-        e.reader.abort();
+        e.task.abort();
     }
     drop(conn);
     let _ = out_tx;
