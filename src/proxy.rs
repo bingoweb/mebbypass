@@ -262,7 +262,7 @@ async fn handle_connect(mut client: TcpStream, target: String, chunk: usize) {
     // fetch kipine geçilir. Site başına liste tutulmaz.
     if port == 443 && tunnel::available() && tunnel::all_enabled() {
         let is_cf = ips.iter().any(|ip| tunnel::is_cloudflare_ip(*ip));
-        if tunnel::relay_available() {
+        if is_cf && tunnel::relay_available() {
             match tunnel::open_tunnel_relay(&host, port).await {
                 Ok(mut handle) => {
                     util::log(&format!("relay: {host}:{port} VPS üzerinden aktarılıyor"));
