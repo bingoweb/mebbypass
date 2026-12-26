@@ -42,8 +42,9 @@ pub const T_RESPHEAD: u8 = 6;
 pub const T_OPENOK: u8 = 7;
 pub const T_OPENFAIL: u8 = 8;
 /// Tek Worker çağrısında (WebSocket oturumunda) ücretsiz planda en çok 50
-/// alt istek (fetch) yapılabilir; kanal bu sayıya yaklaşınca emekliye ayrılır.
-const FETCH_LIMIT_PER_CHANNEL: u32 = 40;
+/// alt istek yapılabilir; ham `connect()` ile fetch() aynı kotayı paylaşır.
+/// Kanal bu sayıya yaklaşınca emekliye ayrılıp yeni oturum açılır.
+const SUBREQ_LIMIT_PER_CHANNEL: u32 = 40;
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
@@ -414,16 +415,6 @@ impl Channel {
         Handle { sender: sender.clone(), receiver: HandleReceiver { rx, sender } }
     }
 
-    pub async fn open(self: &Arc<Self>, host: &str, port: u16) -> Result<Handle, String> {
-        let (sid, rx) = self.register();
-        let payload = serde_json::json!({"host": host, "port": port}).to_string();
-        if let Err(e) = self.send_packet(T_OPEN, sid, payload.as_bytes()).await {
-            self.remove(sid);
-            return Err(e);
-        }
-        Ok(self.make_handle(sid, rx))
-    }
-
     fn fail_all(&self) {
         self.dead.store(true, Ordering::Relaxed);
         let drained: Vec<_> = self
@@ -591,70 +582,20 @@ fn prune_pool(pool: &mut Vec<Arc<Channel>>) -> Vec<Arc<Channel>> {
     close
 }
 
-async fn pick_channel() -> Result<Arc<Channel>, String> {
-    let mut pool = POOL.lock().await;
-    let to_close = prune_pool(&mut pool);
-    let mut best: Option<Arc<Channel>> = None;
-    for c in pool.iter() {
-        if c.fetch_retired.load(Ordering::Relaxed) {
-            continue;
-        }
-        let n = c.count();
-        if n < MAX_STREAMS_PER_CHANNEL && best.as_ref().map(|b| n < b.count()).unwrap_or(true) {
-            best = Some(c.clone());
-        }
-    }
-    if let Some(b) = best {
-        drop(pool);
-        for c in to_close {
-            c.shutdown();
-        }
-        return Ok(b);
-    }
-    let active_count = pool
-        .iter()
-        .filter(|c| !c.fetch_retired.load(Ordering::Relaxed))
-        .count();
-    if active_count >= MAX_CHANNELS {
-        if let Some(b) = pool
-            .iter()
-            .filter(|c| !c.fetch_retired.load(Ordering::Relaxed))
-            .min_by_key(|c| c.count())
-            .cloned()
-        {
-            drop(pool);
-            for c in to_close {
-                c.shutdown();
-            }
-            return Ok(b);
-        }
-    }
-    drop(pool);
-    let ch = new_channel().await?;
-    let mut pool = POOL.lock().await;
-    pool.push(ch.clone());
-    drop(pool);
-    for c in to_close {
-        c.shutdown();
-    }
-    Ok(ch)
-}
-
-/// Fetch akışı için kanal seçer; çağrı kotası dolan kanalı emekliye ayırıp
-/// yeni bir WebSocket oturumu (yeni Worker çağrısı, taze 50 alt istek
-/// hakkı) açar. Böylece site başına liste gerekmez, sınır aşılmaz.
-async fn pick_fetch_channel() -> Result<(Arc<Channel>, u16, mpsc::UnboundedReceiver<StreamEvent>), String> {
+/// Tüm akışlar (ham TCP OPEN ve fetch) için kanal seçer; alt istek kotası
+/// dolan kanalı emekliye ayırıp yeni bir WebSocket oturumu (yeni Worker
+/// çağrısı, taze 50 alt istek hakkı) açar. Akış kilit altında kaydedilir.
+async fn pick_channel_slot() -> Result<(Arc<Channel>, u16, mpsc::UnboundedReceiver<StreamEvent>), String> {
     let mut pool = POOL.lock().await;
     let to_close = prune_pool(&mut pool);
     if let Some(c) = pool.iter().find(|c| {
         !c.fetch_retired.load(Ordering::Relaxed)
-            && c.fetch_count.load(Ordering::Relaxed) < FETCH_LIMIT_PER_CHANNEL
+            && c.fetch_count.load(Ordering::Relaxed) < SUBREQ_LIMIT_PER_CHANNEL
             && c.count() < MAX_STREAMS_PER_CHANNEL
     }) {
         let n = c.fetch_count.fetch_add(1, Ordering::SeqCst) + 1;
-        if n >= FETCH_LIMIT_PER_CHANNEL {
+        if n >= SUBREQ_LIMIT_PER_CHANNEL {
             c.fetch_retired.store(true, Ordering::SeqCst);
-            util::log("fetch kanalı alt istek kotasını doldurdu; yeni tünel oturumu açılacak");
         }
         // Akışı kilit altında kaydet: emekli kanalın boş görünüp erken
         // kapatılması yarışını önler.
@@ -669,7 +610,7 @@ async fn pick_fetch_channel() -> Result<(Arc<Channel>, u16, mpsc::UnboundedRecei
     drop(pool);
     let ch = new_channel().await?;
     ch.fetch_count.store(1, Ordering::SeqCst);
-    if FETCH_LIMIT_PER_CHANNEL <= 1 {
+    if SUBREQ_LIMIT_PER_CHANNEL <= 1 {
         ch.fetch_retired.store(true, Ordering::SeqCst);
     }
     let (sid, rx) = ch.register();
@@ -686,15 +627,24 @@ async fn pick_fetch_channel() -> Result<(Arc<Channel>, u16, mpsc::UnboundedRecei
 /// OpenError::Rejected döner (çağıran otomatik fetch kipine geçer).
 pub async fn open_tunnel(host: &str, port: u16) -> Result<Handle, OpenError> {
     let mut last = String::from("tünel açılamadı");
+    let payload = serde_json::json!({"host": host, "port": port}).to_string();
     for _ in 0..2 {
-        match pick_channel().await {
-            Ok(ch) => match ch.open(host, port).await {
-                Ok(mut h) => match h.receiver.wait_open(Duration::from_millis(3000)).await {
+        match pick_channel_slot().await {
+            Ok((ch, sid, rx)) => {
+                if let Err(e) = ch.send_packet(T_OPEN, sid, payload.as_bytes()).await {
+                    ch.remove(sid);
+                    last = e;
+                    continue;
+                }
+                let mut h = ch.make_handle(sid, rx);
+                match h.receiver.wait_open(Duration::from_millis(3000)).await {
                     Ok(()) => return Ok(h),
-                    Err(e) => return Err(OpenError::Rejected(e)),
-                },
-                Err(e) => last = e,
-            },
+                    Err(e) => {
+                        h.sender.close_now();
+                        return Err(OpenError::Rejected(e));
+                    }
+                }
+            }
             Err(e) => last = e,
         }
     }
@@ -835,7 +785,7 @@ pub async fn fetch_request(
     if body.len() > MAX_FETCH_BODY {
         return Err("istek gövdesi çok büyük".into());
     }
-    let (ch, sid, mut rx) = pick_fetch_channel().await?;
+    let (ch, sid, mut rx) = pick_channel_slot().await?;
     let sender = HandleSender { channel: ch.clone(), sid, closed: Arc::new(AtomicBool::new(false)) };
     let meta = serde_json::json!({
         "method": method,
