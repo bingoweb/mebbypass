@@ -1,0 +1,12 @@
+{
+  "WebRtcIPHandling": "disable_non_proxied_udp",
+  "WebRtcAllowLegacyTLSProtocols": false,
+  "QuicAllowed": false,
+  "BuiltInDnsClientEnabled": false,
+  "DnsOverHttpsMode": "off",
+  "NetworkPredictionOptions": 2,
+  "EnableMediaRouter": false,
+  "MetricsReportingEnabled": false,
+  "SafeBrowsingExtendedReportingEnabled": false,
+  "UrlKeyedAnonymizedDataCollectionEnabled": false
+}

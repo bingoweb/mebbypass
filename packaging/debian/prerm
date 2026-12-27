@@ -4,7 +4,14 @@ set -e
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     if command -v systemctl >/dev/null 2>&1; then
         systemctl disable --now mebbypass-guncelle.service >/dev/null 2>&1 || true
+        systemctl disable --now mebbypass-firewall.service >/dev/null 2>&1 || true
     fi
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet mebbypass >/dev/null 2>&1 || true
+    fi
+    rm -f /usr/lib/systemd/system/mebbypass-firewall.service /etc/mebbypass/firewall.nft 2>/dev/null || true
+    rm -rf /usr/share/mebbypass 2>/dev/null || true
+    rm -f /etc/opt/chrome/policies/managed/mebbypass.json /etc/chromium/policies/managed/mebbypass.json 2>/dev/null || true
     rm -rf /var/lib/mebbypass-update 2>/dev/null || true
     rm -f /var/log/mebbypass-guncelle.log 2>/dev/null || true
 

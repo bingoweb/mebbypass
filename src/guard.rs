@@ -446,6 +446,19 @@ fn rollback(c: &Conf, reason: &str) {
             let _ = Command::new("chown").args(["-R", &format!("{user}:{user}"), &db_s]).output();
         }
     }
+    // Sıfır sızıntı duvarı ve tarayıcı politikaları da kalmasın; aksi hâlde
+    // paket silindikten sonra makinede internet kesik kalır.
+    let _ = Command::new("systemctl").args(["disable", "--now", "mebbypass-firewall.service"]).output();
+    let _ = Command::new("nft").args(["delete", "table", "inet", "mebbypass"]).output();
+    let _ = fs::remove_file("/usr/lib/systemd/system/mebbypass-firewall.service");
+    let _ = fs::remove_file("/etc/mebbypass/firewall.nft");
+    let _ = fs::remove_dir_all("/usr/share/mebbypass");
+    for p in [
+        "/etc/opt/chrome/policies/managed/mebbypass.json",
+        "/etc/chromium/policies/managed/mebbypass.json",
+    ] {
+        let _ = fs::remove_file(p);
+    }
     log("yerel sertifika güven kayıtları kaldırıldı");
 
     // 5) Kullanıcı durum klasörü, paketler ve kendi dosyalarımız.

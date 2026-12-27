@@ -2,7 +2,7 @@
 
 # 🛰️ mebbypass
 
-[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.9.0-blue)](#)
+[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.10.0-blue)](#)
 [![rust](https://img.shields.io/badge/Rust-1.80%2B-informational?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![platform](https://img.shields.io/badge/platform-Pardus%20ETAP%2023%20%7C%20Debian%2012-green)](#)
 [![arayüz](https://img.shields.io/badge/aray%C3%BCz-GTK3-purple)](#)
@@ -53,7 +53,7 @@ testi** (boş SNI, DoT, QUIC, ECH, IPv6…).
 ## 📦 Kurulum (.deb)
 
 ```bash
-sudo dpkg -i mebbypass_0.9.0-1_amd64.deb
+sudo dpkg -i mebbypass_0.10.0-1_amd64.deb
 sudo apt-get install -f   # eksik bağımlılık varsa tamamlar
 ```
 
@@ -137,6 +137,26 @@ bilgisayarlar en geç ~15 saniye içinde güncellenir. Günlük:
 `/var/log/mebbypass-guncelle.log`. Elle denetim: `sudo mebbypass --guncelle`.
 
 ## 🗒️ Sürüm notları
+
+**0.10.0 — Sıfır sızıntı: kill switch, tarayıcı politikaları, SO_MARK**
+
+- `mebbypass-firewall.service` (nftables) makineden dışarı yalnız kendi VPS
+  relay'imize (443) ve SO_MARK=1 işaretli proxy/guard soketlerinin tünel/DoH
+  uçlarına çıkışa izin verir; kalan tüm TCP RST, UDP/QUIC/WebRTC/ICMP ve IPv6
+  reddedilir. Proxy çökse ya da dursa bile doğrudan internet kapalı kalır
+  (kill switch). Paketle gelir, postinst etkinleştirir; kaldırma/geri almada
+  temizlenir.
+- Proxy ve guard dışa giden tüm TLS/tünel soketlerine SO_MARK=1 koyar
+  (postinst `cap_net_admin` verir). Güvenlik duvarı Cloudflare/DoH uçlarına
+  yalnız bu işaretli soketleri geçirir; tarayıcı ve diğer uygulamalar bu IP'lere
+  doğrudan ulaşamaz.
+- Firefox politikası: WebRTC tamamen kapalı, TURN kapalı, ICE yalnız proxy,
+  DoH kapalı, HTTP/3/QUIC kapalı, DNS/bağlantı ön okuma kapalı, proxy
+  düşünce doğrudan bağlanma yok.
+- Chrome politikası: `WebRtcIPHandling: disable_non_proxied_udp`, QUIC kapalı,
+  yerleşik DNS istemcisi ve DoH kapalı, ağ tahmini kapalı, Media Router kapalı.
+- tahtapilot servisi kendi kullanıcı kimliğiyle Cloudflare uçlarına çıkabilir;
+  Worker tüneli bu süreç için kapalıysa proxy otomatik olarak VPS relay'e düşer.
 
 **0.9.0 — DPI ve izlenmeye karşı güçlendirme**
 

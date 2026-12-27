@@ -1,0 +1,28 @@
+{
+  "policies": {
+    "Certificates": {
+      "Install": [
+        "/usr/local/share/ca-certificates/mebbypass-ca.crt"
+      ]
+    },
+    "DNSOverHTTPS": {
+      "Enabled": false
+    },
+    "Preferences": {
+      "media.peerconnection.enabled": false,
+      "media.peerconnection.turn.disable": true,
+      "media.peerconnection.ice.proxy_only": true,
+      "network.proxy.failover_direct": false,
+      "network.http.http3.enable": false,
+      "network.trr.mode": 5,
+      "network.dns.disablePrefetch": true,
+      "network.dns.disablePrefetchFromHTTPS": true,
+      "network.prefetch-next": false,
+      "network.predictor.enabled": false,
+      "network.http.speculative-parallel-limit": 0,
+      "browser.urlbar.speculativeConnect.enabled": false,
+      "network.captive-portal-service.enabled": false,
+      "network.connectivity-service.enabled": false
+    }
+  }
+}

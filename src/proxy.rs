@@ -379,6 +379,48 @@ async fn handle_connect(mut client: TcpStream, target: String, chunk: usize) {
             }
             Err(tunnel::OpenError::Tunnel(e)) => {
                 util::log(&format!("tünel açılamadı ({host}:{port}): {e}"));
+                // Worker tüneli bu süreç için kapalıysa (güvenlik duvarı vb.)
+                // trafiği VPS relay üzerinden aktarmayı dene; başarısızsa
+                // aşağıdaki doğrudan yol da güvenlik duvarınca kapalıdır.
+                if tunnel::relay_available() {
+                    if let Ok(mut handle) = tunnel::open_tunnel_relay(&host, port).await {
+                        util::log(&format!(
+                            "relay: {host}:{port} VPS üzerinden aktarılıyor (Worker tüneli yok)"
+                        ));
+                        if client
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let first_flight = read_first_tls_record(&mut client).await;
+                        if first_flight.is_empty() {
+                            return;
+                        }
+                        if handle.send(&first_flight).await.is_err() {
+                            fronting::serve_fetch(
+                                fronting::PrefixedStream::new(first_flight, client),
+                                &host,
+                            )
+                            .await;
+                            return;
+                        }
+                        match handle.recv(Some(Duration::from_secs(8))).await {
+                            Ok(data) if !data.is_empty() => {
+                                tunnel::bridge_with_first(client, handle, &data).await;
+                            }
+                            _ => {
+                                fronting::serve_fetch(
+                                    fronting::PrefixedStream::new(first_flight, client),
+                                    &host,
+                                )
+                                .await;
+                            }
+                        }
+                        return;
+                    }
+                }
             }
         }
     }

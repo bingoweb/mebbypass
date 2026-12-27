@@ -1,0 +1,13 @@
+[Unit]
+Description=mebbypass sifir sizinti duvari (kill switch)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/mebbypass/firewall.nft
+ExecStop=-/usr/sbin/nft delete table inet mebbypass
+
+[Install]
+WantedBy=multi-user.target

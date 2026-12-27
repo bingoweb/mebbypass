@@ -138,6 +138,20 @@ fn main() {
         "usr/share/icons/hicolor/scalable/apps",
         "usr/share/doc",
         "usr/share/doc/mebbypass",
+        "usr/share/mebbypass",
+        "etc",
+        "etc/mebbypass",
+        "etc/firefox-esr",
+        "etc/firefox-esr/policies",
+        "etc/firefox",
+        "etc/firefox/policies",
+        "etc/opt",
+        "etc/opt/chrome",
+        "etc/opt/chrome/policies",
+        "etc/opt/chrome/policies/managed",
+        "etc/chromium",
+        "etc/chromium/policies",
+        "etc/chromium/policies/managed",
     ];
     let mut files = Vec::new();
     files.push(Entry::File("usr/bin/mebbypass", bin_data, 0o755));
@@ -156,6 +170,38 @@ fn main() {
     files.push(Entry::File(
         "usr/share/icons/hicolor/scalable/apps/mebbypass.svg",
         read_lf(&pack.join("mebbypass.svg")),
+        0o644,
+    ));
+    files.push(Entry::File(
+        "usr/share/mebbypass/firewall.nft.tpl",
+        read_lf(&pack.join("firewall.nft.tpl")),
+        0o644,
+    ));
+    files.push(Entry::File(
+        "usr/lib/systemd/system/mebbypass-firewall.service",
+        read_lf(&pack.join("mebbypass-firewall.service")),
+        0o644,
+    ));
+    let chrome_policy = read_lf(&pack.join("mebbypass-chrome-policy.json"));
+    files.push(Entry::File(
+        "etc/opt/chrome/policies/managed/mebbypass.json",
+        chrome_policy.clone(),
+        0o644,
+    ));
+    files.push(Entry::File(
+        "etc/chromium/policies/managed/mebbypass.json",
+        chrome_policy,
+        0o644,
+    ));
+    let firefox_policy = read_lf(&pack.join("mebbypass-firefox-policy.json"));
+    files.push(Entry::File(
+        "etc/firefox-esr/policies/policies.json",
+        firefox_policy.clone(),
+        0o644,
+    ));
+    files.push(Entry::File(
+        "etc/firefox/policies/policies.json",
+        firefox_policy,
         0o644,
     ));
     files.push(Entry::File(

@@ -282,3 +282,39 @@ pub fn is_domain_blocked_page(status: u16, body: &[u8]) -> bool {
     let low_tr = low.replace("i\u{307}", "i"); // Türkçe büyük İ küçülünce i + nokta
     BLOCK_SIGNATURES.iter().any(|m| low.contains(m) || low_tr.contains(m))
 }
+
+// ------------------------------------------------------ soket işareti (SO_MARK)
+
+/// İşaretli soketler güvenlik duvarında yalnız tünel/DoH uçlarına çıkabilir.
+pub fn mark_fd(fd: std::os::fd::RawFd) -> bool {
+    let mark: u32 = 1;
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            &mark as *const _ as *const libc::c_void,
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    rc == 0
+}
+
+/// `addr` (host:port) adresine işaretli bir TCP soketiyle bağlanır.
+pub async fn connect_marked(addr: &str) -> std::io::Result<tokio::net::TcpStream> {
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(addr).await?.collect();
+    let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "adres çözülemedi");
+    for a in addrs {
+        let sock = if a.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()?
+        } else {
+            tokio::net::TcpSocket::new_v6()?
+        };
+        mark_fd(std::os::fd::AsRawFd::as_raw_fd(&sock));
+        match sock.connect(a).await {
+            Ok(s) => return Ok(s),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}

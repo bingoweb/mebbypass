@@ -512,7 +512,7 @@ async fn ws_connect_ep(ep: &Endpoint, token: &str) -> Result<Arc<Channel>, Strin
         ep.host.clone()
     };
     let addr = format!("{}:{}", host_for_url, ep.port);
-    let tcp = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
+    let tcp = match tokio::time::timeout(CONNECT_TIMEOUT, util::connect_marked(&addr)).await {
         Ok(Ok(t)) => t,
         Ok(Err(e)) => return Err(format!("tünel TCP: {e}")),
         Err(_) => return Err("tünel TCP zaman aşımı".into()),

@@ -209,6 +209,11 @@ pub fn set_system(port: u16, on: bool) {
     mark_user_stop(!on);
     if !on {
         fronting::uninstall_trust_if_root();
+        if is_root() {
+            let _ = Command::new("systemctl")
+                .args(["stop", "mebbypass-firewall.service"])
+                .output();
+        }
     }
 }
 

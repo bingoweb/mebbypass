@@ -278,7 +278,33 @@ pub fn install_trust_if_root() -> bool {
             let _ = Command::new("update-ca-certificates").output();
         }
     }
-    let policy = format!("{{\"policies\":{{\"Certificates\":{{\"Install\":[\"{}\"]}}}}}}\n", ca.display());
+    // Firefox politikası: CA güveni + sıfır sızıntı tercihleri (WebRTC kapalı,
+    // DoH kapalı, HTTP/3/QUIC kapalı, ön okuma/bağlantı tahmini kapalı, proxy
+    // düşünce doğrudan bağlanma yok).
+    let policy = serde_json::json!({
+        "policies": {
+            "Certificates": { "Install": [ca.to_string_lossy()] },
+            "DNSOverHTTPS": { "Enabled": false },
+            "Preferences": {
+                "media.peerconnection.enabled": false,
+                "media.peerconnection.turn.disable": true,
+                "media.peerconnection.ice.proxy_only": true,
+                "network.proxy.failover_direct": false,
+                "network.http.http3.enable": false,
+                "network.trr.mode": 5,
+                "network.dns.disablePrefetch": true,
+                "network.dns.disablePrefetchFromHTTPS": true,
+                "network.prefetch-next": false,
+                "network.predictor.enabled": false,
+                "network.http.speculative-parallel-limit": 0,
+                "browser.urlbar.speculativeConnect.enabled": false,
+                "network.captive-portal-service.enabled": false,
+                "network.connectivity-service.enabled": false
+            }
+        }
+    })
+    .to_string()
+        + "\n";
     for d in ["/etc/firefox-esr/policies", "/etc/firefox/policies"] {
         let _ = fs::create_dir_all(d);
         let _ = fs::write(format!("{d}/policies.json"), &policy);

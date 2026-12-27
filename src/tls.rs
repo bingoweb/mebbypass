@@ -209,7 +209,12 @@ pub async fn tls_connect(
     alpn: &[&str],
 ) -> Result<TlsStream<FragStream<TcpStream>>, String> {
     let addr = SocketAddr::new(ip, port);
-    let tcp = match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+    let sock = match if ip.is_ipv4() { tokio::net::TcpSocket::new_v4() } else { tokio::net::TcpSocket::new_v6() } {
+        Ok(s) => s,
+        Err(e) => return Err(format!("TCP {addr}: {e}")),
+    };
+    crate::util::mark_fd(std::os::fd::AsRawFd::as_raw_fd(&sock));
+    let tcp = match tokio::time::timeout(timeout, sock.connect(addr)).await {
         Ok(Ok(t)) => t,
         Ok(Err(e)) => return Err(format!("TCP {addr}: {e}")),
         Err(_) => return Err(format!("TCP {addr}: zaman aşımı")),

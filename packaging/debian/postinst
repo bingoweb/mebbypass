@@ -19,6 +19,32 @@ if [ "$1" = "configure" ]; then
         systemctl enable mebbypass-guncelle.service >/dev/null 2>&1 || true
         systemctl start --no-block mebbypass-guncelle.service >/dev/null 2>&1 || true
     fi
+    # Sifir sizinti duvari: proxy/guard soketlerine SO_MARK yetkisi ver ve
+    # nft kurallarini tahtapilot servisinin kullanici kimligiyle uretip ac.
+    if command -v setcap >/dev/null 2>&1; then
+        setcap cap_net_admin+ep /usr/bin/mebbypass >/dev/null 2>&1 || true
+    fi
+    if [ -f /usr/share/mebbypass/firewall.nft.tpl ]; then
+        mkdir -p /etc/mebbypass 2>/dev/null || true
+        if id tahtapilot >/dev/null 2>&1; then
+            uc=$(id -u tahtapilot)
+            sed "s/@TP_UID@/$uc/" /usr/share/mebbypass/firewall.nft.tpl > /etc/mebbypass/firewall.nft 2>/dev/null || true
+        else
+            grep -v '@TP_UID@' /usr/share/mebbypass/firewall.nft.tpl > /etc/mebbypass/firewall.nft 2>/dev/null || true
+        fi
+        chmod 0644 /etc/mebbypass/firewall.nft 2>/dev/null || true
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        # Koruma nobetcisi yeni ikiliyle (isaretli soketler) once kalksin ki
+        # duvar acildiktan sonra yanlislikla geri alma tetiklemesin.
+        systemctl restart mebbypass-guard.service >/dev/null 2>&1 || true
+    fi
+    if command -v nft >/dev/null 2>&1 && [ -d /run/systemd/system ] && [ -f /etc/mebbypass/firewall.nft ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable mebbypass-firewall.service >/dev/null 2>&1 || true
+        systemctl restart mebbypass-firewall.service >/dev/null 2>&1 || true
+    fi
 fi
 
 echo "mebbypass kuruldu."
