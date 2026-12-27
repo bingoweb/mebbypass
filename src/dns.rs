@@ -56,7 +56,13 @@ async fn do_answer(url: &str, ip: &str, sni: &str, name: &str, qtype: u16, timeo
     };
 
     let mut rawdata: Vec<u8> = Vec::new();
-    if tunnel::available() {
+    if tunnel::relay_available() {
+        // Gizlilik: DoH sorgusu önce VPS relay üzerinden şifreli gitsin.
+        rawdata = tunnel::https_request_relay(&ipc, sni, req.as_bytes(), timeout)
+            .await
+            .unwrap_or_default();
+    }
+    if !ok200(&rawdata) && tunnel::available() {
         // Gizlilik: DoH sorgusu tünelden şifreli gitsin.
         rawdata = tunnel::https_request(&ipc, sni, req.as_bytes(), timeout)
             .await

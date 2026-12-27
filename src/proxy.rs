@@ -612,6 +612,13 @@ async fn handle_plain_http(mut client: TcpStream, first: Vec<u8>, chunk: usize) 
         url.clone()
     };
     lines[0] = format!("{method} {path} {version}");
+    // Proxy'ye özel başlıklar hedefe sızmasın (parmak izi/iz bırakmaz).
+    lines = std::iter::once(lines.remove(0))
+        .chain(lines.into_iter().filter(|l| {
+            let low = l.to_ascii_lowercase();
+            !low.starts_with("proxy-connection:") && !low.starts_with("proxy-authorization:")
+        }))
+        .collect();
     let mut rewritten = lines.join("\r\n").into_bytes();
     rewritten.extend_from_slice(b"\r\n\r\n");
     if headers.len() > sep {

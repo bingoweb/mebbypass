@@ -65,23 +65,27 @@ pub struct Conf {
     pub endpoints: Vec<Endpoint>,
     pub token: String,
     pub all: bool,
-    /// Cloudflare adreslerine uçtan uca TLS ile bağlanan Cloudflare dışı relay (isteğe bağlı).
-    pub relay: Option<Endpoint>,
+    /// Uçtan uca TLS ile bağlanan Cloudflare dışı relay uçları (sırayla denenir).
+    pub relays: Vec<Endpoint>,
 }
 
-fn env_relay(token: &str) -> Option<Endpoint> {
-    let u = std::env::var("MEBBYPASS_RELAY_URL").ok()?;
-    if u.trim().is_empty() {
-        return None;
+fn env_relays(token: &str) -> Vec<Endpoint> {
+    let mut out = Vec::new();
+    if let Ok(u) = std::env::var("MEBBYPASS_RELAY_URL") {
+        if !u.trim().is_empty() {
+            if let Ok(ep) = parse_endpoint(&u, token) {
+                out.push(ep);
+            }
+        }
     }
-    parse_endpoint(&u, token).ok()
+    out
 }
 
 pub fn parse_conf() -> Result<Conf, String> {
     if let Ok(env_url) = std::env::var("MEBBYPASS_TUNNEL_URL") {
         if !env_url.trim().is_empty() {
             let ep = parse_endpoint(&env_url, "")?;
-            return Ok(Conf { endpoints: vec![ep], token: String::new(), all: true, relay: env_relay("") });
+            return Ok(Conf { endpoints: vec![ep], token: String::new(), all: true, relays: env_relays("") });
         }
     }
     let path = util::state_dir().join("tunnel.json");
@@ -116,18 +120,59 @@ pub fn parse_conf() -> Result<Conf, String> {
     if endpoints.is_empty() {
         return Err("tünel adresi geçersiz".into());
     }
-    let relay = env_relay(&token).or_else(|| {
-        v.get("relay")
-            .and_then(|r| r.as_str())
-            .filter(|r| !r.trim().is_empty())
-            .and_then(|r| parse_endpoint(r, &token).ok())
-    });
-    Ok(Conf { endpoints, token, all, relay })
+    let mut relays = env_relays(&token);
+    let mut add_relay = |s: &str| {
+        if !s.trim().is_empty() {
+            if let Ok(ep) = parse_endpoint(s, &token) {
+                if !relays.iter().any(|r| r.host == ep.host && r.port == ep.port && r.path == ep.path) {
+                    relays.push(ep);
+                }
+            }
+        }
+    };
+    if let Some(r) = v.get("relay").and_then(|r| r.as_str()) {
+        add_relay(r);
+    }
+    if let Some(arr) = v.get("relays").and_then(|r| r.as_array()) {
+        for r in arr {
+            if let Some(s) = r.as_str() {
+                add_relay(s);
+            }
+        }
+    }
+    Ok(Conf { endpoints, token, all, relays })
 }
 
-/// Cloudflare dışı relay yapılandırılmış mı?
+static RELAY_DOWN_UNTIL: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+const RELAY_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Son denemede açılamayan relay kısa süre atlanır; her istekte zaman
+/// kaybetmeden Worker yoluna düşülür.
+fn relay_cooling() -> bool {
+    let mut g = RELAY_DOWN_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    match *g {
+        Some(t) if t > std::time::Instant::now() => true,
+        Some(_) => {
+            *g = None;
+            false
+        }
+        None => false,
+    }
+}
+
+pub fn mark_relay_down() {
+    let mut g = RELAY_DOWN_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(std::time::Instant::now() + RELAY_COOLDOWN);
+}
+
+pub fn clear_relay_down() {
+    let mut g = RELAY_DOWN_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    *g = None;
+}
+
+/// Cloudflare dışı relay yapılandırılmış ve erişilebilir mi?
 pub fn relay_available() -> bool {
-    parse_conf().map(|c| c.relay.is_some()).unwrap_or(false)
+    !relay_cooling() && parse_conf().map(|c| !c.relays.is_empty()).unwrap_or(false)
 }
 
 fn parse_endpoint(url: &str, top_token: &str) -> Result<Endpoint, String> {
@@ -586,7 +631,10 @@ async fn ws_connect_ep(ep: &Endpoint, token: &str) -> Result<Arc<Channel>, Strin
 async fn new_channel(use_relay: bool) -> Result<Arc<Channel>, String> {
     let conf = parse_conf()?;
     let endpoints: Vec<Endpoint> = if use_relay {
-        vec![conf.relay.clone().ok_or("relay yapılandırılmamış")?]
+        if conf.relays.is_empty() {
+            return Err("relay yapılandırılmamış".into());
+        }
+        conf.relays.clone()
     } else {
         conf.endpoints.clone()
     };
@@ -709,7 +757,55 @@ pub async fn open_tunnel(host: &str, port: u16) -> Result<Handle, OpenError> {
 
 /// Cloudflare adreslerine relay üzerinden ham TCP akışı açar.
 pub async fn open_tunnel_relay(host: &str, port: u16) -> Result<Handle, OpenError> {
-    open_tunnel_on(host, port, true).await
+    match open_tunnel_on(host, port, true).await {
+        Ok(h) => {
+            clear_relay_down();
+            Ok(h)
+        }
+        Err(e) => {
+            // Hedef reddi (OpenFail) relay'in kendisinin sağlıklı olduğunu
+            // gösterir; yalnız tünel/kanal hatasında relay'i dinlenmeye al.
+            if matches!(e, OpenError::Tunnel(_)) {
+                mark_relay_down();
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Relay üzerinden ip:443'e TLS ile istek atıp yanıtı döndürür (DoH vb.).
+pub async fn https_request_relay(ip: &str, sni: &str, request: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
+    let handle = open_tunnel_relay(ip, 443).await.map_err(|e| e.to_string())?;
+    let duplex = spawn_duplex_bridge(handle);
+    let mut tls = tls::tls_on_stream(duplex, sni, true, &["http/1.1"], timeout).await?;
+    let fut = async {
+        tls.write_all(request).await.map_err(|e| format!("relay TLS yazma: {e}"))?;
+        tls.flush().await.map_err(|e| format!("relay TLS flush: {e}"))?;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 16384];
+        loop {
+            match tls.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    if out.len() > (1 << 20) {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if out.is_empty() {
+                        return Err(format!("relay TLS okuma: {e}"));
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    };
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(r) => r,
+        Err(_) => Err("relay TLS zaman aşımı".to_string()),
+    }
 }
 
 // ------------------------------------------------------- tünel üzerinden TLS

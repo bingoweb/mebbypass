@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -29,6 +29,9 @@ const T_CLOSE: u8 = 3;
 const T_OPENOK: u8 = 7;
 const T_OPENFAIL: u8 = 8;
 const MAX_STREAMS: usize = 256;
+/// Eşzamanlı WebSocket oturumu üst sınırı (kaynak tükenmesine karşı).
+const MAX_CONNS: usize = 2048;
+static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
 
 fn tunnel_key(token: &str) -> [u8; 32] {
     let mut h = Sha256::new();
@@ -396,13 +399,18 @@ async fn handle_conn(mut tcp: TcpStream, key: [u8; 32]) {
         return;
     }
     if !head.contains("upgrade: websocket") {
+        // Yol kapalı bir dosya gibi görünsün; 426 tünel ipucu vermez.
         let _ = tcp
-            .write_all(b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found")
             .await;
         return;
     }
+    let mut cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    cfg.max_message_size = Some(2 << 20);
+    cfg.max_frame_size = Some(2 << 20);
+    cfg.max_write_buffer_size = 4 << 20;
     let stream = PrefixedStream { prefix: buf, pos: 0, inner: tcp };
-    match tokio_tungstenite::accept_async(stream).await {
+    match tokio_tungstenite::accept_async_with_config(stream, Some(cfg)).await {
         Ok(ws) => run_ws(ws, key).await,
         Err(e) => eprintln!("ws el sikismasi: {e}"),
     }
@@ -420,9 +428,15 @@ async fn main() {
         match listener.accept().await {
             Ok((tcp, _)) => {
                 let _ = tcp.set_nodelay(true);
+                if ACTIVE_CONNS.fetch_add(1, Ordering::SeqCst) >= MAX_CONNS {
+                    ACTIVE_CONNS.fetch_sub(1, Ordering::SeqCst);
+                    drop(tcp);
+                    continue;
+                }
                 let key = key;
                 tokio::spawn(async move {
                     handle_conn(tcp, key).await;
+                    ACTIVE_CONNS.fetch_sub(1, Ordering::SeqCst);
                 });
             }
             Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,

@@ -2,7 +2,7 @@
 
 # 🛰️ mebbypass
 
-[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.8.1-blue)](#)
+[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.9.0-blue)](#)
 [![rust](https://img.shields.io/badge/Rust-1.80%2B-informational?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![platform](https://img.shields.io/badge/platform-Pardus%20ETAP%2023%20%7C%20Debian%2012-green)](#)
 [![arayüz](https://img.shields.io/badge/aray%C3%BCz-GTK3-purple)](#)
@@ -53,7 +53,7 @@ testi** (boş SNI, DoT, QUIC, ECH, IPv6…).
 ## 📦 Kurulum (.deb)
 
 ```bash
-sudo dpkg -i mebbypass_0.8.1-1_amd64.deb
+sudo dpkg -i mebbypass_0.9.0-1_amd64.deb
 sudo apt-get install -f   # eksik bağımlılık varsa tamamlar
 ```
 
@@ -137,6 +137,18 @@ bilgisayarlar en geç ~15 saniye içinde güncellenir. Günlük:
 `/var/log/mebbypass-guncelle.log`. Elle denetim: `sudo mebbypass --guncelle`.
 
 ## 🗒️ Sürüm notları
+
+**0.9.0 — DPI ve izlenmeye karşı güçlendirme**
+
+- Relay yapılandırması artık `"relays": ["wss://...", ...]` listesi kabul eder;
+  uçlar sırayla denenir. Açılamayan relay 30 saniye dinlenmeye alınır, bu sırada
+  her istekte zaman kaybetmeden Worker yoluna düşülür.
+- DNS-over-HTTPS sorguları önce VPS relay üzerinden şifreli gider; MEB'in yerel
+  DNS'ine düşen sorgu sayısı azalır.
+- Düz HTTP'de `Proxy-Connection` ve `Proxy-Authorization` başlıkları hedefe
+  sızmaz.
+- Relay: yalnız WebSocket yükseltmesini kabul eder, kapalı yolda 404 döner
+  (426 tünel ipucu vermez), 2048 eşzamanlı bağlantı ve 2 MB çerçeve sınırı vardır.
 
 **0.8.1 — VPS relay: Cloudflare adresleri için, karışık yol seçimi**
 
