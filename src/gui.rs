@@ -116,6 +116,22 @@ window.mbp-win { background-color: #eef2f7; color: #0f172a; }
 .mbp-chip-val { font-size: 18px; font-weight: 800; color: #0f172a; }
 .mbp-chip-lbl { font-size: 11px; color: #64748b; }
 .mbp-row { padding: 9px 0; }
+.mbp-relay-row {
+  background-color: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 8px 10px;
+  margin: 4px 0;
+}
+.mbp-relay-row label { color: #0f172a; }
+.mbp-spin {
+  background-color: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 9px;
+  color: #0f172a;
+}
+.mbp-spin entry { background-color: #ffffff; color: #0f172a; border: none; }
+.mbp-spin button { background-color: #f1f5f9; color: #0f172a; border: none; }
 .mbp-row-title { font-weight: 600; font-size: 13px; color: #0f172a; }
 .mbp-row-sub { font-size: 11px; color: #64748b; }
 .mbp-badge {
@@ -311,7 +327,7 @@ struct UiState {
     sw_auto: gtk::Switch,
     sw_all: gtk::Switch,
     relays: RefCell<Vec<String>>,
-    relays_box: gtk::ListBox,
+    relays_box: gtk::Box,
     relay_entry: gtk::Entry,
     relay_status: gtk::Label,
     fw_badge: gtk::Label,
@@ -463,7 +479,6 @@ impl UiState {
         self.btn_stop.set_sensitive(true);
         self.port.set_sensitive(false);
         self.chunk.set_sensitive(false);
-        self.sw_system.set_sensitive(false);
         self.update_tray(true);
         self.update_chips();
     }
@@ -483,7 +498,6 @@ impl UiState {
         self.btn_stop.set_sensitive(false);
         self.port.set_sensitive(true);
         self.chunk.set_sensitive(true);
-        self.sw_system.set_sensitive(true);
         self.update_tray(false);
         self.update_chips();
     }
@@ -593,7 +607,7 @@ impl UiState {
         }
         for url in list {
             let row = gtk::Box::new(Orientation::Horizontal, 10);
-            row.style_context().add_class("mbp-row");
+            row.style_context().add_class("mbp-relay-row");
             let lbl = label(&url, "mbp-row-title");
             lbl.set_hexpand(true);
             lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
@@ -1099,8 +1113,7 @@ pub fn run() {
     rsub.set_line_wrap(true);
     rsub.set_max_width_chars(80);
     c_relay.pack_start(&rsub, false, false, 0);
-    let relays_box = gtk::ListBox::new();
-    relays_box.set_selection_mode(gtk::SelectionMode::None);
+    let relays_box = gtk::Box::new(Orientation::Vertical, 6);
     c_relay.pack_start(&relays_box, false, false, 0);
     let entry_row = gtk::Box::new(Orientation::Horizontal, 8);
     let relay_entry = gtk::Entry::new();
@@ -1128,8 +1141,10 @@ pub fn run() {
     let port = gtk::SpinButton::with_range(1024.0, 65535.0, 1.0);
     port.set_value(util::DEFAULT_PORT as f64);
     port.set_hexpand(false);
+    port.style_context().add_class("mbp-spin");
     let chunk = gtk::SpinButton::with_range(0.0, 64.0, 1.0);
     chunk.set_value(8.0);
+    chunk.style_context().add_class("mbp-spin");
     let sw_system = gtk::Switch::new();
     sw_system.set_active(true);
     sw_system.set_halign(gtk::Align::Start);
@@ -1371,6 +1386,7 @@ pub fn run() {
     }
 
     state.refresh_all_settings();
+    state.relay_status.set_text("");
     state.update_security();
     state.append("mebbypass arayüzü hazır.\n");
 
