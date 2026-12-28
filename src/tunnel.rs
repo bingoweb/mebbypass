@@ -1091,3 +1091,72 @@ pub fn is_cloudflare_ip(ip: std::net::IpAddr) -> bool {
     }
     false
 }
+
+// ------------------------------------------------------------ arayüz ayarları
+
+pub struct UiConf {
+    pub all: bool,
+    pub relays: Vec<String>,
+    pub url: String,
+    pub has_token: bool,
+}
+
+/// Arayüz için tunnel.json özeti (token değeri döndürülmez).
+pub fn ui_conf() -> Option<UiConf> {
+    let path = util::state_dir().join("tunnel.json");
+    let text = std::fs::read_to_string(&path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let all = v.get("all").and_then(|a| a.as_bool()).unwrap_or(true);
+    let mut relays = Vec::new();
+    if let Some(arr) = v.get("relays").and_then(|r| r.as_array()) {
+        for r in arr {
+            if let Some(s) = r.as_str() {
+                if !s.trim().is_empty() {
+                    relays.push(s.to_string());
+                }
+            }
+        }
+    }
+    if let Some(r) = v.get("relay").and_then(|r| r.as_str()) {
+        if !r.trim().is_empty() && !relays.iter().any(|x| x == r) {
+            relays.insert(0, r.to_string());
+        }
+    }
+    let mut url = v.get("url").and_then(|u| u.as_str()).unwrap_or("").to_string();
+    if url.is_empty() {
+        if let Some(arr) = v.get("urls").and_then(|u| u.as_array()) {
+            if let Some(first) = arr.first().and_then(|u| u.as_str()) {
+                url = first.to_string();
+            }
+        }
+    }
+    let has_token = v.get("token").and_then(|t| t.as_str()).map(|t| !t.is_empty()).unwrap_or(false);
+    Some(UiConf { all, relays, url, has_token })
+}
+
+/// Arayüzden gizlilik kipi ve relay listesini tunnel.json'a yazar; token ve
+/// Worker adresi korunur. Değişiklikler yeni bağlantılarda hemen geçerlidir.
+pub fn ui_save(all: bool, relays: &[String]) -> Result<(), String> {
+    let path = util::state_dir().join("tunnel.json");
+    let text = std::fs::read_to_string(&path).map_err(|_| "tunnel.json bulunamadı".to_string())?;
+    let mut v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("tunnel.json: {e}"))?;
+    let obj = v.as_object_mut().ok_or("tunnel.json biçimi geçersiz")?;
+    obj.insert("all".into(), serde_json::Value::Bool(all));
+    let clean: Vec<serde_json::Value> = relays
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(serde_json::Value::String)
+        .collect();
+    obj.remove("relay");
+    if clean.is_empty() {
+        obj.remove("relays");
+    } else {
+        obj.insert("relays".into(), serde_json::Value::Array(clean));
+    }
+    let tmp = util::state_dir().join("tunnel.json.tmp");
+    util::write_secret(&tmp, serde_json::to_string(&v).unwrap_or_default().as_bytes())
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    Ok(())
+}

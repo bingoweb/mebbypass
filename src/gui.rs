@@ -1,8 +1,10 @@
-//! mebbypass GTK3 arayüzü (Rust): durum kartı, ayarlar, canlı log, tepsi.
+//! mebbypass GTK3 arayüzü: modern yan menü, durum kartı, tünel/relay
+//! ayarları, sıfır sızıntı durumu, canlı günlük ve tepsi.
 
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
+use std::process::Command;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,49 +16,184 @@ use ksni::menu::StandardItem;
 use crate::diagnosis;
 use crate::proxy::{Server, StartError};
 use crate::system;
+use crate::tunnel;
 use crate::util;
+use crate::VERSION;
 
 const CSS: &str = r#"
-.mbp-card {
-  border-radius: 12px;
-  background-color: alpha(currentColor, 0.05);
-  border: 1px solid alpha(currentColor, 0.12);
-  padding: 14px 16px;
+* { font-family: "Inter", "Cantarell", "DejaVu Sans", sans-serif; }
+
+window.mbp-win { background-color: #eef2f7; color: #0f172a; }
+
+.mbp-side {
+  background-color: #101827;
+  color: #cbd5e1;
+  padding: 18px 12px;
+  min-width: 210px;
 }
+.mbp-brand { padding: 4px 8px 18px 8px; }
+.mbp-logo {
+  background-image: linear-gradient(135deg, #2563eb, #0ea5e9);
+  color: #ffffff;
+  border-radius: 10px;
+  font-weight: 800;
+  font-size: 18px;
+  padding: 6px 11px;
+}
+.mbp-brand-title { color: #ffffff; font-weight: 700; font-size: 15px; }
+.mbp-brand-sub { color: #94a3b8; font-size: 11px; }
+.mbp-nav {
+  background: transparent;
+  border: none;
+  border-radius: 9px;
+  box-shadow: none;
+  color: #cbd5e1;
+  padding: 10px 12px;
+  margin: 2px 0;
+  font-weight: 600;
+  font-size: 13px;
+}
+.mbp-nav:hover { background-color: rgba(255,255,255,0.07); color: #ffffff; }
+.mbp-nav.mbp-nav-active { background-color: #2563eb; color: #ffffff; }
+.mbp-ver { color: #64748b; font-size: 11px; padding: 8px; }
+
+.mbp-content { padding: 22px 26px; }
+.mbp-h1 { font-size: 22px; font-weight: 800; color: #0f172a; }
+.mbp-h2 { font-size: 13px; font-weight: 700; color: #0f172a; }
+.mbp-muted { color: #64748b; font-size: 12px; }
+.mbp-card {
+  background-color: #ffffff;
+  border: 1px solid #dbe3ee;
+  border-radius: 14px;
+  padding: 16px 18px;
+}
+.mbp-hero {
+  background-image: linear-gradient(135deg, #1d4ed8, #0ea5e9);
+  border-radius: 16px;
+  padding: 20px 22px;
+  color: #ffffff;
+}
+.mbp-hero-title { font-size: 26px; font-weight: 800; color: #ffffff; }
+.mbp-hero-sub { font-size: 12px; color: #dbeafe; }
+.mbp-hero-icon { color: #ffffff; }
 .mbp-pill {
   border-radius: 999px;
-  padding: 3px 14px;
-  font-weight: bold;
+  padding: 4px 14px;
+  font-weight: 700;
+  font-size: 12px;
+  color: #ffffff;
+  background-color: #16a34a;
 }
-.mbp-run { background-color: #26a269; color: #ffffff; }
-.mbp-stop { background-color: alpha(currentColor, 0.22); }
-.mbp-big { font-size: 24px; font-weight: bold; }
-.mbp-sub { font-size: 11px; }
-.mbp-mono { font-family: monospace; font-size: 10px; }
-.mbp-title { font-weight: bold; }
+.mbp-pill.mbp-pill-off { background-color: rgba(255,255,255,0.25); }
+.mbp-btn-primary {
+  background-image: linear-gradient(135deg, #2563eb, #0ea5e9);
+  color: #ffffff;
+  border: none;
+  border-radius: 10px;
+  padding: 10px 20px;
+  font-weight: 700;
+  box-shadow: none;
+}
+.mbp-btn-primary:hover { background-image: linear-gradient(135deg, #1d4ed8, #0284c7); }
+.mbp-btn-primary:disabled { opacity: 0.45; }
+.mbp-btn-ghost {
+  background-color: #ffffff;
+  color: #0f172a;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  padding: 9px 16px;
+  font-weight: 600;
+  box-shadow: none;
+}
+.mbp-btn-ghost:hover { background-color: #f1f5f9; }
+.mbp-btn-ghost:disabled { opacity: 0.45; }
+.mbp-chip {
+  background-color: #ffffff;
+  border: 1px solid #dbe3ee;
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+.mbp-chip-val { font-size: 18px; font-weight: 800; color: #0f172a; }
+.mbp-chip-lbl { font-size: 11px; color: #64748b; }
+.mbp-row { padding: 9px 0; }
+.mbp-row-title { font-weight: 600; font-size: 13px; color: #0f172a; }
+.mbp-row-sub { font-size: 11px; color: #64748b; }
+.mbp-badge {
+  border-radius: 999px;
+  padding: 3px 12px;
+  font-weight: 700;
+  font-size: 11px;
+  color: #ffffff;
+  background-color: #dc2626;
+}
+.mbp-badge.mbp-badge-ok { background-color: #16a34a; }
+.mbp-entry {
+  border-radius: 9px;
+  border: 1px solid #cbd5e1;
+  padding: 8px 10px;
+  background-color: #ffffff;
+  color: #0f172a;
+}
+.mbp-entry:focus { border-color: #2563eb; }
+.mbp-mono {
+  font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+  font-size: 11px;
+  background-color: #0f172a;
+  color: #e2e8f0;
+  padding: 12px;
+  border-radius: 10px;
+}
+.mbp-status-ok { color: #16a34a; font-weight: 700; font-size: 12px; }
+.mbp-status-err { color: #dc2626; font-weight: 700; font-size: 12px; }
 "#;
 
 fn load_css() {
     let prov = gtk::CssProvider::new();
-    if let Err(e) = prov.load_from_data(CSS.as_bytes()) {
-        let _ = e;
+    if prov.load_from_data(CSS.as_bytes()).is_err() {
+        return;
     }
     if let Some(screen) = gdk::Screen::default() {
-        gtk::StyleContext::add_provider_for_screen(
-            &screen,
-            &prov,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
+        gtk::StyleContext::add_provider_for_screen(&screen, &prov, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
 }
 
-fn icon_btn(text: &str, icon: &str) -> gtk::Button {
+fn btn(text: &str, icon: Option<&str>, class: &str) -> gtk::Button {
     let b = gtk::Button::new();
-    let bx = gtk::Box::new(Orientation::Horizontal, 6);
-    bx.pack_start(&gtk::Image::from_icon_name(Some(icon), gtk::IconSize::Button), false, false, 0);
+    let bx = gtk::Box::new(Orientation::Horizontal, 7);
+    bx.set_halign(gtk::Align::Center);
+    if let Some(ic) = icon {
+        bx.pack_start(&gtk::Image::from_icon_name(Some(ic), gtk::IconSize::Button), false, false, 0);
+    }
     bx.pack_start(&gtk::Label::new(Some(text)), false, false, 0);
     b.add(&bx);
+    b.style_context().add_class(class);
     b
+}
+
+fn label(text: &str, class: &str) -> gtk::Label {
+    let l = gtk::Label::new(Some(text));
+    l.style_context().add_class(class);
+    l.set_xalign(0.0);
+    l
+}
+
+fn card(outer: &gtk::Box, margin_bottom: i32) -> gtk::Box {
+    let c = gtk::Box::new(Orientation::Vertical, 10);
+    c.style_context().add_class("mbp-card");
+    c.set_margin_bottom(margin_bottom);
+    outer.pack_start(&c, false, false, 0);
+    c
+}
+
+fn chip(outer: &gtk::Box, title: &str) -> (gtk::Label, gtk::Label) {
+    let c = gtk::Box::new(Orientation::Vertical, 2);
+    c.style_context().add_class("mbp-chip");
+    let val = label("-", "mbp-chip-val");
+    let lbl = label(title, "mbp-chip-lbl");
+    c.pack_start(&val, false, false, 0);
+    c.pack_start(&lbl, false, false, 0);
+    outer.pack_start(&c, true, true, 0);
+    (val, lbl)
 }
 
 #[derive(Clone, Copy)]
@@ -78,6 +215,8 @@ enum UiMsg {
     TaniProgress(String),
     TaniDone(String),
     TaniFailed(String),
+    Notice(String),
+    RefreshSecurity,
 }
 
 struct TrayState {
@@ -96,7 +235,7 @@ fn tray_icon_pixmap() -> Vec<ksni::Icon> {
         for x in 0..size {
             let dist = (((x as f32 - c).powi(2)) + ((y as f32 - c).powi(2))).sqrt();
             if dist <= r_out - 3.0 {
-                data.extend_from_slice(&[0xFF, 53, 101, 164]); // ARGB: koyu mavi
+                data.extend_from_slice(&[0xFF, 53, 101, 164]);
             } else if dist <= r_out {
                 data.extend_from_slice(&[0xFF, 138, 180, 224]);
             } else {
@@ -121,11 +260,7 @@ impl ksni::Tray for TrayState {
         tray_icon_pixmap()
     }
     fn tool_tip(&self) -> ksni::ToolTip {
-        ksni::ToolTip {
-            title: "mebbypass".into(),
-            description: self.tooltip.clone(),
-            ..Default::default()
-        }
+        ksni::ToolTip { title: "mebbypass".into(), description: self.tooltip.clone(), ..Default::default() }
     }
     fn activate(&mut self, _x: i32, _y: i32) {
         let _ = self.tx.send(UiMsg::Action(TrayAction::Toggle));
@@ -157,15 +292,34 @@ impl ksni::Tray for TrayState {
 
 struct UiState {
     window: gtk::Window,
+    stack: gtk::Stack,
+    nav_btns: Vec<(gtk::Button, &'static str)>,
     status_big: gtk::Label,
     status_sub: gtk::Label,
+    status_icon: gtk::Image,
     pill: gtk::Label,
     btn_start: gtk::Button,
     btn_stop: gtk::Button,
     btn_tani: gtk::Button,
+    chip_port: gtk::Label,
+    chip_mode: gtk::Label,
+    chip_relay: gtk::Label,
+    chip_doh: gtk::Label,
     port: gtk::SpinButton,
     chunk: gtk::SpinButton,
     sw_system: gtk::Switch,
+    sw_auto: gtk::Switch,
+    sw_all: gtk::Switch,
+    relays: RefCell<Vec<String>>,
+    relays_box: gtk::ListBox,
+    relay_entry: gtk::Entry,
+    relay_status: gtk::Label,
+    fw_badge: gtk::Label,
+    cap_badge: gtk::Label,
+    ff_badge: gtk::Label,
+    chrome_badge: gtk::Label,
+    fw_note: gtk::Label,
+    btn_fw: gtk::Button,
     log_view: gtk::TextView,
     log_hint: gtk::Label,
     tx: glib::Sender<UiMsg>,
@@ -177,6 +331,34 @@ struct UiState {
     internal_port: Cell<u16>,
     hidden_hinted: Cell<bool>,
     log_offset: Cell<u64>,
+}
+
+fn firewall_active() -> bool {
+    Command::new("nft")
+        .args(["list", "table", "inet", "mebbypass"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn cap_ok() -> bool {
+    Command::new("getcap")
+        .arg("/usr/bin/mebbypass")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("cap_net_admin"))
+        .unwrap_or(false)
+}
+
+fn ff_policy_ok() -> bool {
+    fs::read_to_string("/etc/firefox-esr/policies/policies.json")
+        .map(|s| s.contains("media.peerconnection.enabled") && s.contains("\"Enabled\": false"))
+        .unwrap_or(false)
+}
+
+fn chrome_policy_ok() -> bool {
+    fs::read_to_string("/etc/opt/chrome/policies/managed/mebbypass.json")
+        .map(|s| s.contains("disable_non_proxied_udp") && s.contains("QuicAllowed"))
+        .unwrap_or(false)
 }
 
 impl UiState {
@@ -201,6 +383,20 @@ impl UiState {
             buf.delete_mark(&mark);
         }
     }
+    fn show_page(&self, name: &str) {
+        self.stack.set_visible_child_name(name);
+        for (b, n) in &self.nav_btns {
+            let sc = b.style_context();
+            if *n == name {
+                sc.add_class("mbp-nav-active");
+            } else {
+                sc.remove_class("mbp-nav-active");
+            }
+        }
+        if name == "sifir" {
+            self.update_security();
+        }
+    }
     fn update_tray(&self, running: bool) {
         let tooltip = if running {
             format!("mebbypass — ÇALIŞIYOR (port {})", self.active_port())
@@ -218,24 +414,33 @@ impl UiState {
         let sc = self.pill.style_context();
         if running {
             self.pill.set_text("● ÇALIŞIYOR");
-            sc.remove_class("mbp-stop");
-            sc.add_class("mbp-run");
+            sc.remove_class("mbp-pill-off");
         } else {
-            self.pill.set_text("● KAPALI");
-            sc.remove_class("mbp-run");
-            sc.add_class("mbp-stop");
+            self.pill.set_text("● DURDURULDU");
+            sc.add_class("mbp-pill-off");
         }
     }
+    fn update_chips(&self) {
+        let n_relay = self.relays.borrow().len();
+        self.chip_port.set_text(&self.active_port().to_string());
+        self.chip_mode.set_text(if self.sw_all.is_active() { "Gizlilik" } else { "Karma" });
+        self.chip_relay.set_text(&n_relay.to_string());
+        let st = util::stats();
+        let ok = st.get("doh_ok").copied().unwrap_or(0);
+        let fail = st.get("doh_fail").copied().unwrap_or(0);
+        self.chip_doh.set_text(&format!("{ok}/{fail}"));
+    }
     fn set_running(&self, port: u16, sistem: bool, background: bool) {
-        self.status_big.set_text("Çalışıyor");
+        self.status_big.set_text("Koruma etkin");
         let mut sub = format!(
-            "http://127.0.0.1:{port} · sistem proxy'si {}",
+            "Proxy 127.0.0.1:{port} adresinde dinliyor · sistem proxy'si {}",
             if sistem { "AÇIK" } else { "KAPALI" }
         );
         if background {
             sub.push_str(" · arka planda");
         }
         self.status_sub.set_text(&sub);
+        let _ = self.status_icon.set_icon_name(Some("security-high-symbolic"));
         self.port.set_value(port as f64);
         self.sw_system.set_active(sistem);
         self.pill_set(true);
@@ -245,6 +450,7 @@ impl UiState {
         self.chunk.set_sensitive(false);
         self.sw_system.set_sensitive(false);
         self.update_tray(true);
+        self.update_chips();
     }
     fn set_stopped(&self, note: &str) {
         self.ext_pid.set(0);
@@ -256,6 +462,7 @@ impl UiState {
             note
         };
         self.status_sub.set_text(sub);
+        let _ = self.status_icon.set_icon_name(Some("network-offline-symbolic"));
         self.pill_set(false);
         self.btn_start.set_sensitive(true);
         self.btn_stop.set_sensitive(false);
@@ -263,12 +470,15 @@ impl UiState {
         self.chunk.set_sensitive(true);
         self.sw_system.set_sensitive(true);
         self.update_tray(false);
+        self.update_chips();
     }
     fn gsettings_on(&self) -> bool {
-        std::process::Command::new("gsettings")
+        Command::new("gsettings")
             .args(["get", "org.gnome.system.proxy", "mode"])
             .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_matches('\'').to_string() == "manual")
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout).trim().trim_matches('\'').to_string() == "manual"
+            })
             .unwrap_or(false)
     }
     fn refresh_external(&self) {
@@ -280,15 +490,14 @@ impl UiState {
             self.ext_pid.set(pid);
             self.ext_port.set(port);
             self.set_running(port, self.gsettings_on(), true);
-            self.append(&format!(
-                "[gui] arka planda çalışan proxy bulundu (PID {pid}, port {port})\n"
-            ));
+            self.append(&format!("[gui] arka planda çalışan proxy bulundu (PID {pid}, port {port})\n"));
         } else if pid == 0 && self.ext_pid.get() != 0 {
             self.ext_pid.set(0);
             self.ext_port.set(0);
             self.set_stopped("Arka plandaki proxy kapandı");
             self.append("[gui] arka plandaki proxy artık çalışmıyor\n");
         }
+        self.update_chips();
     }
     fn poll_log(&self) {
         let path = util::log_file();
@@ -297,6 +506,9 @@ impl UiState {
         let mut off = self.log_offset.get();
         if len < off {
             off = 0;
+        }
+        if len == off {
+            return;
         }
         if f.seek(SeekFrom::Start(off)).is_err() {
             return;
@@ -309,6 +521,18 @@ impl UiState {
             }
         }
     }
+    fn show_notice(&self, msg: &str) {
+        let dlg = gtk::MessageDialog::new(
+            Some(&self.window),
+            gtk::DialogFlags::empty(),
+            gtk::MessageType::Info,
+            gtk::ButtonsType::Ok,
+            "Bilgi",
+        );
+        dlg.set_secondary_text(Some(msg));
+        dlg.run();
+        dlg.close();
+    }
     fn show_error(&self, msg: &str) {
         let dlg = gtk::MessageDialog::new(
             Some(&self.window),
@@ -320,6 +544,64 @@ impl UiState {
         dlg.set_secondary_text(Some(msg));
         dlg.run();
         dlg.close();
+    }
+    fn update_security(&self) {
+        let fw = firewall_active();
+        set_badge(&self.fw_badge, fw);
+        set_badge(&self.cap_badge, cap_ok());
+        set_badge(&self.ff_badge, ff_policy_ok());
+        set_badge(&self.chrome_badge, chrome_policy_ok());
+        self.fw_note.set_text(if fw {
+            "Etkin: doğrudan internet, QUIC, WebRTC, IPv6 ve keyfi portlar kapalı; yalnız VPS relay ve işaretli tünel soketleri çıkabilir."
+        } else {
+            "Kapalı: doğrudan bağlantılar serbest. Sıfır sızıntı için duvarı başlatın."
+        });
+        let txt = if fw { "Duvarı Durdur" } else { "Duvarı Başlat" };
+        if let Some(child) = self.btn_fw.child().and_then(|c| c.downcast::<gtk::Box>().ok()) {
+            for c in child.children() {
+                if let Ok(l) = c.downcast::<gtk::Label>() {
+                    l.set_text(txt);
+                }
+            }
+        }
+    }
+    fn refresh_relays_ui(self: &Rc<Self>) {
+        while let Some(child) = self.relays_box.children().last().cloned() {
+            self.relays_box.remove(&child);
+        }
+        let list = self.relays.borrow().clone();
+        if list.is_empty() {
+            let l = label("Henüz relay ucu yok — Cloudflare Worker tüneli kullanılıyor.", "mbp-muted");
+            l.set_margin_top(4);
+            l.set_margin_bottom(4);
+            self.relays_box.add(&l);
+        }
+        for url in list {
+            let row = gtk::Box::new(Orientation::Horizontal, 10);
+            row.style_context().add_class("mbp-row");
+            let lbl = label(&url, "mbp-row-title");
+            lbl.set_hexpand(true);
+            lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            lbl.set_tooltip_text(Some(&url));
+            let rm = btn("Kaldır", Some("list-remove-symbolic"), "mbp-btn-ghost");
+            let this = self.clone();
+            rm.connect_clicked(move |_| {
+                this.relays.borrow_mut().retain(|x| x != &url);
+                this.refresh_relays_ui();
+                this.relay_status.set_text("Kaydedilmedi — Kaydet'e basın.");
+            });
+            row.pack_start(&lbl, true, true, 0);
+            row.pack_end(&rm, false, false, 0);
+            self.relays_box.add(&row);
+        }
+        self.update_chips();
+    }
+    fn refresh_all_settings(self: &Rc<Self>) {
+        if let Some(c) = tunnel::ui_conf() {
+            self.sw_all.set_active(c.all);
+            *self.relays.borrow_mut() = c.relays;
+        }
+        self.refresh_relays_ui();
     }
     fn on_start(self: &Rc<Self>) {
         if self.is_running() {
@@ -350,20 +632,6 @@ impl UiState {
                 }
             }
         });
-    }
-    fn stop_external_blocking(&self) -> bool {
-        let (mut pid, port) = external_running();
-        if pid == 0 {
-            pid = self.ext_pid.get();
-            let p = self.ext_port.get();
-            if pid != 0 && port == 0 {
-                return self.kill_external(pid, p);
-            }
-        }
-        if pid != 0 {
-            return self.kill_external(pid, port);
-        }
-        false
     }
     fn kill_external(&self, pid: i32, port: u16) -> bool {
         unsafe {
@@ -400,10 +668,14 @@ impl UiState {
         } else {
             let external = self.ext_pid.get() != 0 || external_running().0 != 0;
             if external {
-                // Dış sürecin beklemesi GUI'yi kısa süre meşgul edebilir.
                 if let Some((pid, port)) = {
                     let (p, po) = external_running();
-                    if p != 0 { Some((p, po)) } else { let p = self.ext_pid.get(); if p != 0 { Some((p, self.ext_port.get())) } else { None } }
+                    if p != 0 {
+                        Some((p, po))
+                    } else {
+                        let p = self.ext_pid.get();
+                        if p != 0 { Some((p, self.ext_port.get())) } else { None }
+                    }
                 } {
                     self.kill_external(pid, port);
                 }
@@ -428,6 +700,56 @@ impl UiState {
             .await;
             let _ = tx.send(UiMsg::TaniDone(path));
         });
+    }
+    fn on_fw_toggle(self: &Rc<Self>) {
+        let active = firewall_active();
+        let action = if active { "stop" } else { "start" };
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = Command::new("pkexec")
+                .args(["systemctl", action, "mebbypass-firewall.service"])
+                .output();
+            let msg = match res {
+                Ok(o) if o.status.success() => format!("Sıfır sızıntı duvarı {}", if active { "durduruldu" } else { "başlatıldı" }),
+                Ok(o) => format!(
+                    "Duvar değiştirilemedi (yönetici yetkisi gerekli): {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ),
+                Err(e) => format!("pkexec çalıştırılamadı: {e}"),
+            };
+            let _ = tx.send(UiMsg::Notice(msg));
+        });
+    }
+    fn on_relay_add(self: &Rc<Self>) {
+        let url = self.relay_entry.text().trim().to_string();
+        if !(url.starts_with("wss://") || url.starts_with("ws://")) {
+            self.relay_status.set_text("Geçersiz adres: wss:// ile başlamalı.");
+            return;
+        }
+        if !self.relays.borrow().iter().any(|x| x == &url) {
+            self.relays.borrow_mut().push(url);
+        }
+        self.relay_entry.set_text("");
+        self.refresh_relays_ui();
+        self.relay_status.set_text("Kaydedilmedi — Kaydet'e basın.");
+    }
+    fn on_relay_save(self: &Rc<Self>) {
+        let all = self.sw_all.is_active();
+        let list = self.relays.borrow().clone();
+        match tunnel::ui_save(all, &list) {
+            Ok(()) => {
+                self.relay_status.set_text("Kaydedildi ✓ Yeni bağlantılarda hemen geçerli.");
+                self.append(&format!(
+                    "[gui] tünel ayarları kaydedildi: {} relay ucu, gizlilik kipi {}\n",
+                    list.len(),
+                    if all { "açık" } else { "kapalı" }
+                ));
+            }
+            Err(e) => {
+                self.relay_status.set_text(&format!("Kaydedilemedi: {e}"));
+            }
+        }
+        self.update_chips();
     }
     fn toggle_window(&self) {
         if self.window.is_visible() {
@@ -476,7 +798,6 @@ impl UiState {
                         util::log(&format!("Proxy arka planda sürüyor (PID {pid}, port {port})"));
                     }
                     Err(e) => {
-                        // Arka plan açılamadı: proxy'yi bu pencerede sürdür.
                         let mut again = Server::new(port, chunk, true, true);
                         match self.rt.block_on(again.start()) {
                             Ok(()) => {
@@ -518,6 +839,17 @@ impl UiState {
     }
 }
 
+fn set_badge(b: &gtk::Label, ok: bool) {
+    let sc = b.style_context();
+    if ok {
+        b.set_text("AKTİF");
+        sc.add_class("mbp-badge-ok");
+    } else {
+        b.set_text("KAPALI");
+        sc.remove_class("mbp-badge-ok");
+    }
+}
+
 fn external_running() -> (i32, u16) {
     let pid = util::read_pid_file();
     let port = util::read_trim(&util::port_file())
@@ -547,61 +879,41 @@ fn handle_msg(st: &Rc<UiState>, msg: UiMsg) -> glib::ControlFlow {
             st.ext_pid.set(0);
             st.set_running(port, sistem, false);
             if fell_back {
-                st.append(&format!(
-                    "[gui] seçilen port dolu; otomatik yedek port kullanılıyor: {port}\n"
-                ));
+                st.append(&format!("[gui] port doluydu; yedek port kullanılıyor: {port}\n"));
             }
-            st.append(&format!("[gui] proxy başlatıldı (port {port})\n"));
         }
         UiMsg::AlreadyRunning { pid } => {
-            st.append(&format!(
-                "[gui] proxy zaten çalışıyor (PID {pid}); mevcut proxy gösteriliyor\n"
-            ));
             st.refresh_external();
-            if !st.is_running() {
-                st.set_stopped("Başlatılamadı — ayrıntılar için Hata iletisine bakın");
-            }
+            let _ = pid;
         }
         UiMsg::StartFailed(e) => {
-            st.refresh_external();
-            if !st.is_running() {
-                st.set_stopped("Başlatılamadı — ayrıntılar için Hata iletisine bakın");
-            }
-            st.show_error(&format!("Başlatılamadı: {e}\n\nTüm aday portlar dolu görünüyor."));
+            st.set_stopped("Başlatılamadı");
+            st.show_error(&format!("Proxy başlatılamadı:\n{e}"));
         }
         UiMsg::Stopped { note } => {
-            let was_external = st.ext_pid.get() != 0;
             st.internal_port.set(0);
-            st.set_stopped(if was_external { note.as_str() } else { "Durduruldu — sistem proxy ayarları geri alındı" });
-            st.append("[gui] proxy durduruldu, sistem ayarları geri alındı\n");
+            st.set_stopped(&note);
         }
         UiMsg::TaniProgress(s) => st.append(&format!("[teşhis] {s}\n")),
         UiMsg::TaniDone(path) => {
             st.btn_tani.set_sensitive(true);
-            st.append(&format!("[teşhis] rapor yazıldı: {path}\n"));
-            let dlg = gtk::MessageDialog::new(
-                Some(&st.window),
-                gtk::DialogFlags::empty(),
-                gtk::MessageType::Info,
-                gtk::ButtonsType::Ok,
-                "Teşhis raporu hazır",
-            );
-            dlg.set_secondary_text(Some(&format!(
-                "Rapor masaüstüne yazıldı:\n{path}\n\nBu dosyayı hata bildirirken sohbete geri gönderin."
-            )));
-            dlg.run();
-            dlg.close();
+            st.append(&format!("[gui] teşhis raporu: {path}\n"));
         }
         UiMsg::TaniFailed(e) => {
             st.btn_tani.set_sensitive(true);
-            st.show_error(&format!("Teşhis çalıştırılamadı: {e}"));
+            st.append(&format!("[gui] teşhis hatası: {e}\n"));
         }
+        UiMsg::Notice(msg) => {
+            st.append(&format!("[gui] {msg}\n"));
+            st.update_security();
+        }
+        UiMsg::RefreshSecurity => st.update_security(),
     }
     glib::ControlFlow::Continue
 }
 
 pub fn run() {
-    if system::acquire_gui_lock() == false {
+    if !system::acquire_gui_lock() {
         eprintln!("mebbypass arayüzü zaten açık.");
         eprintln!("Açık pencereyi kullanın ya da tepsi simgesine tıklayın.");
         return;
@@ -621,134 +933,334 @@ pub fn run() {
 
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
     window.set_title("mebbypass");
-    window.set_default_size(580, 500);
+    window.set_default_size(960, 660);
+    window.set_size_request(860, 580);
     window.set_position(gtk::WindowPosition::Center);
+    window.style_context().add_class("mbp-win");
 
-    // Başlık çubuğu
     let header = gtk::HeaderBar::new();
     header.set_show_close_button(true);
     header.set_title(Some("mebbypass"));
     header.set_subtitle(Some("MEB bypass proxy"));
-    let btn_start = icon_btn("Başlat", "media-playback-start-symbolic");
-    let btn_stop = icon_btn("Durdur", "media-playback-stop-symbolic");
-    let btn_tani = icon_btn("Teşhis", "system-search-symbolic");
-    btn_stop.set_sensitive(false);
-    header.pack_start(&btn_start);
-    header.pack_start(&btn_stop);
-    header.pack_end(&btn_tani);
     window.set_titlebar(Some(&header));
 
-    let outer = gtk::Box::new(Orientation::Vertical, 12);
-    outer.set_margin_top(14);
-    outer.set_margin_bottom(14);
-    outer.set_margin_start(16);
-    outer.set_margin_end(16);
-    window.add(&outer);
+    let root = gtk::Box::new(Orientation::Horizontal, 0);
+    window.add(&root);
 
-    // Durum kartı
-    let card = gtk::Box::new(Orientation::Vertical, 8);
-    card.style_context().add_class("mbp-card");
-    outer.pack_start(&card, false, false, 0);
-    let pill = gtk::Label::new(Some("● KAPALI"));
-    pill.style_context().add_class("mbp-pill");
-    pill.style_context().add_class("mbp-stop");
-    let pill_box = gtk::Box::new(Orientation::Horizontal, 0);
-    pill_box.pack_start(&pill, false, false, 0);
-    card.pack_start(&pill_box, false, false, 0);
-    let status_big = gtk::Label::new(Some("Durduruldu"));
-    status_big.style_context().add_class("mbp-big");
-    status_big.set_xalign(0.0);
-    card.pack_start(&status_big, false, false, 0);
-    let status_sub = gtk::Label::new(Some("Başlat'a basın — 8080 doluysa yedek port otomatik seçilir"));
-    status_sub.style_context().add_class("mbp-sub");
-    status_sub.style_context().add_class("dim-label");
-    status_sub.set_xalign(0.0);
-    status_sub.set_line_wrap(true);
-    card.pack_start(&status_sub, false, false, 0);
+    // ------------------------------------------------------------ yan menü
+    let side = gtk::Box::new(Orientation::Vertical, 2);
+    side.style_context().add_class("mbp-side");
+    root.pack_start(&side, false, false, 0);
 
-    // Ayarlar kartı
-    let settings = gtk::Box::new(Orientation::Vertical, 10);
-    settings.style_context().add_class("mbp-card");
-    outer.pack_start(&settings, false, false, 0);
-    let st_title = gtk::Label::new(Some("Ayarlar"));
-    st_title.style_context().add_class("mbp-title");
-    st_title.set_xalign(0.0);
-    settings.pack_start(&st_title, false, false, 0);
+    let brand = gtk::Box::new(Orientation::Horizontal, 10);
+    brand.style_context().add_class("mbp-brand");
+    let logo = label("M", "mbp-logo");
+    brand.pack_start(&logo, false, false, 0);
+    let brand_txt = gtk::Box::new(Orientation::Vertical, 0);
+    brand_txt.pack_start(&label("mebbypass", "mbp-brand-title"), false, false, 0);
+    brand_txt.pack_start(&label("gizli tünel proxy", "mbp-brand-sub"), false, false, 0);
+    brand.pack_start(&brand_txt, false, false, 0);
+    side.pack_start(&brand, false, false, 0);
+
+    let stack = gtk::Stack::new();
+    stack.set_hexpand(true);
+    stack.set_vexpand(true);
+    stack.set_transition_type(gtk::StackTransitionType::Crossfade);
+    stack.set_transition_duration(160);
+
+    let mut nav_btns: Vec<(gtk::Button, &'static str)> = Vec::new();
+    for (icon, text, name) in [
+        ("go-home-symbolic", "Genel Bakış", "genel"),
+        ("network-transmit-receive-symbolic", "Tünel & Relay", "tunel"),
+        ("security-high-symbolic", "Sıfır Sızıntı", "sifir"),
+        ("utilities-terminal-symbolic", "Günlük", "gunluk"),
+    ] {
+        let b = gtk::Button::new();
+        let bx = gtk::Box::new(Orientation::Horizontal, 10);
+        bx.pack_start(&gtk::Image::from_icon_name(Some(icon), gtk::IconSize::Menu), false, false, 0);
+        bx.pack_start(&gtk::Label::new(Some(text)), false, false, 0);
+        b.add(&bx);
+        b.style_context().add_class("mbp-nav");
+        b.set_relief(gtk::ReliefStyle::None);
+        nav_btns.push((b.clone(), name));
+        side.pack_start(&b, false, false, 0);
+    }
+    let spacer = gtk::Box::new(Orientation::Vertical, 0);
+    spacer.set_vexpand(true);
+    side.pack_end(&spacer, true, true, 0);
+    side.pack_end(&label(&format!("v{VERSION} · taylansoylu.tech"), "mbp-ver"), false, false, 0);
+
+    // ------------------------------------------------------------ GENEL
+    let p_genel = gtk::Box::new(Orientation::Vertical, 0);
+    p_genel.style_context().add_class("mbp-content");
+    p_genel.pack_start(&label("Genel Bakış", "mbp-h1"), false, false, 0);
+    let gsub = label("Proxy durumu, bağlantı sayıları ve hızlı işlemler.", "mbp-muted");
+    gsub.set_margin_top(2);
+    gsub.set_margin_bottom(14);
+    p_genel.pack_start(&gsub, false, false, 0);
+
+    let hero = gtk::Box::new(Orientation::Horizontal, 16);
+    hero.style_context().add_class("mbp-hero");
+    hero.set_margin_bottom(14);
+    let status_icon = gtk::Image::from_icon_name(Some("network-offline-symbolic"), gtk::IconSize::Dialog);
+    status_icon.style_context().add_class("mbp-hero-icon");
+    hero.pack_start(&status_icon, false, false, 0);
+    let hero_txt = gtk::Box::new(Orientation::Vertical, 3);
+    hero_txt.set_hexpand(true);
+    let top_row = gtk::Box::new(Orientation::Horizontal, 10);
+    let status_big = label("Durduruldu", "mbp-hero-title");
+    let pill = label("● DURDURULDU", "mbp-pill");
+    pill.set_halign(gtk::Align::Center);
+    pill.set_valign(gtk::Align::Center);
+    pill.style_context().add_class("mbp-pill-off");
+    top_row.pack_start(&status_big, false, false, 0);
+    top_row.pack_start(&pill, false, false, 0);
+    hero_txt.pack_start(&top_row, false, false, 0);
+    let status_sub = label("Başlat'a basın — 8080 doluysa yedek port otomatik seçilir", "mbp-hero-sub");
+    hero_txt.pack_start(&status_sub, false, false, 0);
+    hero.pack_start(&hero_txt, true, true, 0);
+    p_genel.pack_start(&hero, false, false, 0);
+
+    let actions = gtk::Box::new(Orientation::Horizontal, 10);
+    actions.set_margin_bottom(14);
+    let btn_start = btn("Başlat", Some("media-playback-start-symbolic"), "mbp-btn-primary");
+    let btn_stop = btn("Durdur", Some("media-playback-stop-symbolic"), "mbp-btn-ghost");
+    btn_stop.set_sensitive(false);
+    let btn_tani = btn("Teşhis Çalıştır", Some("system-search-symbolic"), "mbp-btn-ghost");
+    actions.pack_start(&btn_start, false, false, 0);
+    actions.pack_start(&btn_stop, false, false, 0);
+    actions.pack_end(&btn_tani, false, false, 0);
+    p_genel.pack_start(&actions, false, false, 0);
+
+    let chips = gtk::Box::new(Orientation::Horizontal, 12);
+    let (chip_port, _) = chip(&chips, "DİNLENEN PORT");
+    let (chip_mode, _) = chip(&chips, "TÜNEL KİPİ");
+    let (chip_relay, _) = chip(&chips, "RELAY UCU");
+    let (chip_doh, _) = chip(&chips, "DoH OK / HATA");
+    p_genel.pack_start(&chips, false, false, 0);
+    stack.add_named(&p_genel, "genel");
+
+    // ------------------------------------------------------------ TÜNEL & RELAY
+    let p_tunel = gtk::Box::new(Orientation::Vertical, 0);
+    p_tunel.style_context().add_class("mbp-content");
+    p_tunel.pack_start(&label("Tünel & Relay", "mbp-h1"), false, false, 0);
+    let tsub = label("VPS relay uçları, gizlilik kipi ve bağlantı ayarları.", "mbp-muted");
+    tsub.set_margin_top(2);
+    tsub.set_margin_bottom(14);
+    p_tunel.pack_start(&tsub, false, false, 0);
+
+    let c_mode = card(&p_tunel, 12);
+    c_mode.pack_start(&label("Gizlilik kipi", "mbp-h2"), false, false, 0);
+    let mode_row = gtk::Box::new(Orientation::Horizontal, 10);
+    let mode_txt = gtk::Box::new(Orientation::Vertical, 2);
+    mode_txt.set_hexpand(true);
+    mode_txt.pack_start(&label("Tüm HTTPS trafiği tünelden geçir", "mbp-row-title"), false, false, 0);
+    mode_txt.pack_start(
+        &label("Kapatılırsa yalnızca engelli siteler tünele alınır; açıkken her bağlantı korunur.", "mbp-row-sub"),
+        false,
+        false,
+        0,
+    );
+    let sw_all = gtk::Switch::new();
+    sw_all.set_valign(gtk::Align::Center);
+    mode_row.pack_start(&mode_txt, true, true, 0);
+    mode_row.pack_end(&sw_all, false, false, 0);
+    c_mode.pack_start(&mode_row, false, false, 0);
+
+    let c_relay = card(&p_tunel, 12);
+    c_relay.pack_start(&label("VPS relay uçları", "mbp-h2"), false, false, 0);
+    let rsub = label(
+        "Cloudflare adresleri bu uçlardan uçtan uca TLS ile aktarılır. Uçlar sırayla denenir; ilk çalışan kullanılır.",
+        "mbp-muted",
+    );
+    rsub.set_line_wrap(true);
+    rsub.set_max_width_chars(80);
+    c_relay.pack_start(&rsub, false, false, 0);
+    let relays_box = gtk::ListBox::new();
+    relays_box.set_selection_mode(gtk::SelectionMode::None);
+    c_relay.pack_start(&relays_box, false, false, 0);
+    let entry_row = gtk::Box::new(Orientation::Horizontal, 8);
+    let relay_entry = gtk::Entry::new();
+    relay_entry.style_context().add_class("mbp-entry");
+    relay_entry.set_placeholder_text(Some("wss://ornek.taylansoylu.tech/tunel-yolu"));
+    relay_entry.set_hexpand(true);
+    let btn_add = btn("Ekle", Some("list-add-symbolic"), "mbp-btn-ghost");
+    entry_row.pack_start(&relay_entry, true, true, 0);
+    entry_row.pack_end(&btn_add, false, false, 0);
+    c_relay.pack_start(&entry_row, false, false, 0);
+    let save_row = gtk::Box::new(Orientation::Horizontal, 10);
+    let relay_status = label("", "mbp-muted");
+    relay_status.set_hexpand(true);
+    relay_status.set_line_wrap(true);
+    let btn_save = btn("Kaydet", Some("document-save-symbolic"), "mbp-btn-primary");
+    save_row.pack_start(&relay_status, true, true, 0);
+    save_row.pack_end(&btn_save, false, false, 0);
+    c_relay.pack_start(&save_row, false, false, 0);
+
+    let c_conn = card(&p_tunel, 0);
+    c_conn.pack_start(&label("Bağlantı ayarları", "mbp-h2"), false, false, 0);
     let grid = gtk::Grid::new();
-    grid.set_column_spacing(12);
+    grid.set_column_spacing(14);
     grid.set_row_spacing(10);
-    settings.pack_start(&grid, false, false, 0);
-    let l_port = gtk::Label::new(Some("Port"));
-    l_port.set_xalign(0.0);
-    grid.attach(&l_port, 0, 0, 1, 1);
     let port = gtk::SpinButton::with_range(1024.0, 65535.0, 1.0);
     port.set_value(util::DEFAULT_PORT as f64);
-    port.set_width_chars(9);
-    grid.attach(&port, 1, 0, 1, 1);
-    let l_chunk = gtk::Label::new(Some("Parça boyu (bayt, 0=kapalı)"));
-    l_chunk.set_xalign(0.0);
-    grid.attach(&l_chunk, 0, 1, 1, 1);
+    port.set_hexpand(false);
     let chunk = gtk::SpinButton::with_range(0.0, 64.0, 1.0);
     chunk.set_value(8.0);
-    grid.attach(&chunk, 1, 1, 1, 1);
-    let l_sys = gtk::Label::new(Some("Sistem proxy'sini ayarla"));
-    l_sys.set_xalign(0.0);
-    l_sys.set_valign(gtk::Align::Center);
-    grid.attach(&l_sys, 0, 2, 1, 1);
     let sw_system = gtk::Switch::new();
     sw_system.set_active(true);
-    sw_system.set_valign(gtk::Align::Center);
-    grid.attach(&sw_system, 1, 2, 1, 1);
-    let l_auto = gtk::Label::new(Some("Açılışta otomatik başlat"));
-    l_auto.set_xalign(0.0);
-    l_auto.set_valign(gtk::Align::Center);
-    grid.attach(&l_auto, 0, 3, 1, 1);
+    sw_system.set_halign(gtk::Align::Start);
     let sw_auto = gtk::Switch::new();
     sw_auto.set_active(system::autostart_enabled());
-    sw_auto.set_valign(gtk::Align::Center);
+    sw_auto.set_halign(gtk::Align::Start);
+    grid.attach(&label("Yerel port (doluysa yedek seçilir)", "mbp-row-title"), 0, 0, 1, 1);
+    grid.attach(&port, 1, 0, 1, 1);
+    grid.attach(&label("ClientHello parça boyu (0 = kapalı)", "mbp-row-title"), 0, 1, 1, 1);
+    grid.attach(&chunk, 1, 1, 1, 1);
+    grid.attach(&label("Sistem proxy'sini otomatik ayarla", "mbp-row-title"), 0, 2, 1, 1);
+    grid.attach(&sw_system, 1, 2, 1, 1);
+    grid.attach(&label("Açılışta otomatik başlat", "mbp-row-title"), 0, 3, 1, 1);
     grid.attach(&sw_auto, 1, 3, 1, 1);
+    c_conn.pack_start(&grid, false, false, 0);
+    let chint = label("Port ve parça boyu bir sonraki başlatmada geçerli olur; relay ve gizlilik kipi kaydedince hemen uygulanır.", "mbp-muted");
+    chint.set_line_wrap(true);
+    c_conn.pack_start(&chint, false, false, 0);
+    stack.add_named(&p_tunel, "tunel");
 
-    // Log kartı
-    let logcard = gtk::Box::new(Orientation::Vertical, 8);
-    logcard.style_context().add_class("mbp-card");
-    outer.pack_start(&logcard, true, true, 0);
-    let log_head = gtk::Box::new(Orientation::Horizontal, 8);
-    let log_title = gtk::Label::new(Some("Canlı Log"));
-    log_title.style_context().add_class("mbp-title");
-    log_title.set_xalign(0.0);
-    log_head.pack_start(&log_title, false, false, 0);
-    let log_hint = gtk::Label::new(Some("Pencere kapatınca tepside sürer"));
-    log_hint.style_context().add_class("dim-label");
-    log_head.pack_start(&log_hint, false, false, 0);
-    let clear_btn = gtk::Button::with_label("Temizle");
-    log_head.pack_end(&clear_btn, false, false, 0);
-    logcard.pack_start(&log_head, false, false, 0);
+    // ------------------------------------------------------------ SIFIR SIZINTI
+    let p_sifir = gtk::Box::new(Orientation::Vertical, 0);
+    p_sifir.style_context().add_class("mbp-content");
+    p_sifir.pack_start(&label("Sıfır Sızıntı", "mbp-h1"), false, false, 0);
+    let zsub = label("Gerçek IP, DNS, QUIC, WebRTC ve doğrudan bağlantı sızıntılarına karşı katmanlar.", "mbp-muted");
+    zsub.set_margin_top(2);
+    zsub.set_margin_bottom(14);
+    p_sifir.pack_start(&zsub, false, false, 0);
+
+    let c_fw = card(&p_sifir, 12);
+    let fw_head = gtk::Box::new(Orientation::Horizontal, 10);
+    fw_head.pack_start(&label("Sıfır sızıntı duvarı (kill switch)", "mbp-h2"), true, true, 0);
+    let fw_badge = label("KAPALI", "mbp-badge");
+    fw_head.pack_end(&fw_badge, false, false, 0);
+    c_fw.pack_start(&fw_head, false, false, 0);
+    let fw_note = label("", "mbp-muted");
+    fw_note.set_line_wrap(true);
+    fw_note.set_max_width_chars(85);
+    c_fw.pack_start(&fw_note, false, false, 0);
+    let fw_row = gtk::Box::new(Orientation::Horizontal, 8);
+    let btn_fw = btn("Duvarı Başlat", Some("security-high-symbolic"), "mbp-btn-ghost");
+    let btn_fw_ref = btn("Yenile", Some("view-refresh-symbolic"), "mbp-btn-ghost");
+    fw_row.pack_start(&btn_fw, false, false, 0);
+    fw_row.pack_end(&btn_fw_ref, false, false, 0);
+    c_fw.pack_start(&fw_row, false, false, 0);
+    let fwhint = label("Duvar, proxy kapansa bile doğrudan interneti kapalı tutar. Açıp kapatmak yönetici (polkit) izni ister.", "mbp-muted");
+    fwhint.set_line_wrap(true);
+    c_fw.pack_start(&fwhint, false, false, 0);
+
+    let c_layers = card(&p_sifir, 0);
+    c_layers.pack_start(&label("Koruma katmanları", "mbp-h2"), false, false, 0);
+    let mut sec_refs: Vec<(gtk::Label, gtk::Label, &str)> = Vec::new();
+    let layers = [
+        ("Soket işareti (SO_MARK)", "Tünel ve DoH soketleri işaretli; işaretsiz hiçbir soket Cloudflare/DoH uçlarına çıkamaz."),
+        ("Firefox sıfır sızıntı politikası", "WebRTC, TURN, DoH, HTTP/3, DNS/bağlantı ön okuma kapalı; proxy düşünce doğrudan bağlanma yok."),
+        ("Chrome sıfır sızıntı politikası", "WebRTC yalnız proxy üzerinden UDP, QUIC kapalı, yerleşik DNS ve DoH kapalı, ağ tahmini kapalı."),
+    ];
+    for (title, detail) in layers {
+        let row = gtk::Box::new(Orientation::Horizontal, 10);
+        row.style_context().add_class("mbp-row");
+        let txt = gtk::Box::new(Orientation::Vertical, 2);
+        txt.set_hexpand(true);
+        txt.pack_start(&label(title, "mbp-row-title"), false, false, 0);
+        let d = label(detail, "mbp-row-sub");
+        d.set_line_wrap(true);
+        d.set_max_width_chars(75);
+        txt.pack_start(&d, false, false, 0);
+        let badge = label("KAPALI", "mbp-badge");
+        badge.set_valign(gtk::Align::Center);
+        row.pack_start(&txt, true, true, 0);
+        row.pack_end(&badge, false, false, 0);
+        c_layers.pack_start(&row, false, false, 0);
+        sec_refs.push((badge, gtk::Label::new(None), title));
+    }
+    let (cap_badge, _, _) = sec_refs.remove(0);
+    let (ff_badge, _, _) = sec_refs.remove(0);
+    let (chrome_badge, _, _) = sec_refs.remove(0);
+    let blocked = label(
+        "Kapalı olan sızıntı yolları: doğrudan HTTP/HTTPS, QUIC/HTTP3 (UDP 443), WebRTC/STUN/TURN, IPv6, keyfi portlar, işaretsiz DoH.",
+        "mbp-muted",
+    );
+    blocked.set_line_wrap(true);
+    blocked.set_margin_top(6);
+    c_layers.pack_start(&blocked, false, false, 0);
+    stack.add_named(&p_sifir, "sifir");
+
+    // ------------------------------------------------------------ GÜNLÜK
+    let p_log = gtk::Box::new(Orientation::Vertical, 0);
+    p_log.style_context().add_class("mbp-content");
+    p_log.pack_start(&label("Günlük", "mbp-h1"), false, false, 0);
+    let lsub = label("Proxy'nin canlı günlüğü — hangi site hangi yoldan (relay/tünel) gitti.", "mbp-muted");
+    lsub.set_margin_top(2);
+    lsub.set_margin_bottom(14);
+    p_log.pack_start(&lsub, false, false, 0);
+    let c_log = gtk::Box::new(Orientation::Vertical, 10);
+    c_log.style_context().add_class("mbp-card");
+    c_log.set_vexpand(true);
+    p_log.pack_start(&c_log, true, true, 0);
     let log_view = gtk::TextView::new();
     log_view.set_editable(false);
     log_view.set_wrap_mode(gtk::WrapMode::Word);
+    log_view.set_monospace(true);
     log_view.style_context().add_class("mbp-mono");
     let sw = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
     sw.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
-    sw.set_shadow_type(gtk::ShadowType::In);
+    sw.set_shadow_type(gtk::ShadowType::None);
     sw.add(&log_view);
-    logcard.pack_start(&sw, true, true, 0);
+    c_log.pack_start(&sw, true, true, 0);
+    let log_hint = label("Pencere kapatınca tepside sürer", "mbp-muted");
+    let clear_btn = btn("Temizle", Some("edit-clear-symbolic"), "mbp-btn-ghost");
+    let log_btns = gtk::Box::new(Orientation::Horizontal, 8);
+    log_hint.set_hexpand(true);
+    log_btns.pack_start(&log_hint, true, true, 0);
+    log_btns.pack_end(&clear_btn, false, false, 0);
+    c_log.pack_start(&log_btns, false, false, 0);
+    stack.add_named(&p_log, "gunluk");
+
+    root.pack_start(&stack, true, true, 0);
 
     let (tx, rx) = glib::MainContext::channel::<UiMsg>(glib::Priority::default());
     let server: Arc<tokio::sync::Mutex<Option<Server>>> = Arc::new(tokio::sync::Mutex::new(None));
 
     let state = Rc::new(UiState {
         window: window.clone(),
+        stack,
+        nav_btns,
         status_big,
         status_sub,
+        status_icon,
         pill,
         btn_start: btn_start.clone(),
         btn_stop: btn_stop.clone(),
         btn_tani: btn_tani.clone(),
+        chip_port,
+        chip_mode,
+        chip_relay,
+        chip_doh,
         port,
         chunk,
         sw_system,
+        sw_auto,
+        sw_all,
+        relays: RefCell::new(Vec::new()),
+        relays_box,
+        relay_entry,
+        relay_status,
+        fw_badge,
+        cap_badge,
+        ff_badge,
+        chrome_badge,
+        fw_note,
+        btn_fw,
         log_view,
-        log_hint: log_hint.clone(),
+        log_hint,
         tx: tx.clone(),
         rt: rt_handle,
         server,
@@ -760,7 +1272,15 @@ pub fn run() {
         log_offset: Cell::new(0),
     });
 
-    // Tepsi (StatusNotifierItem / xapp-sn-watcher)
+    // Yan menü tıklamaları
+    for (b, name) in &state.nav_btns {
+        let st = state.clone();
+        let name = *name;
+        b.connect_clicked(move |_| st.show_page(name));
+    }
+    state.show_page("genel");
+
+    // Tepsi
     let tray_state = TrayState {
         tx: tx.clone(),
         running: false,
@@ -772,7 +1292,7 @@ pub fn run() {
     svc.spawn();
     *state.tray.borrow_mut() = Some(tray_handle);
 
-    // Düğmeler
+    // Düğmeler ve anahtarlar
     {
         let st = state.clone();
         btn_start.connect_clicked(move |_| st.on_start());
@@ -782,11 +1302,13 @@ pub fn run() {
         btn_tani.connect_clicked(move |_| st.on_tani());
         let st = state.clone();
         clear_btn.connect_clicked(move |_| {
-            if let Some(b) = st.log_view.buffer() { b.set_text(""); }
+            if let Some(b) = st.log_view.buffer() {
+                b.set_text("");
+            }
             st.log_offset.set(fs::metadata(util::log_file()).map(|m| m.len()).unwrap_or(0));
         });
         let st = state.clone();
-        sw_auto.connect_state_set(move |_sw, active| {
+        state.sw_auto.connect_state_set(move |_sw, active| {
             system::set_autostart(active);
             st.append(&format!(
                 "[gui] açılışta otomatik başlat: {}\n",
@@ -794,9 +1316,25 @@ pub fn run() {
             ));
             glib::Propagation::Proceed
         });
+        let st = state.clone();
+        btn_add.connect_clicked(move |_| st.on_relay_add());
+        let st = state.clone();
+        let entry = state.relay_entry.clone();
+        entry.connect_activate(move |_| st.on_relay_add());
+        let st = state.clone();
+        btn_save.connect_clicked(move |_| st.on_relay_save());
+        let st = state.clone();
+        state.btn_fw.connect_clicked(move |_| st.on_fw_toggle());
+        let st = state.clone();
+        btn_fw_ref.connect_clicked(move |_| st.update_security());
+        let st = state.clone();
+        state.sw_all.connect_state_set(move |_sw, _active| {
+            st.relay_status.set_text("Kaydedilmedi — Kaydet'e basın.");
+            glib::Propagation::Proceed
+        });
     }
 
-    // Pencere kapatma: tepside gizle
+    // Pencere kapatma → tepsiye gizle
     {
         let st = state.clone();
         window.connect_delete_event(move |_w, _e| {
@@ -809,27 +1347,37 @@ pub fn run() {
         });
     }
 
+    state.refresh_all_settings();
+    state.update_security();
     state.append("mebbypass arayüzü hazır.\n");
 
-    // Mesaj kanalı
     {
         let st = state.clone();
         rx.attach(None, move |msg| handle_msg(&st, msg));
     }
-
-    // Log izleme (1.5 sn)
+    // Log izleme
     {
         let st = state.clone();
-        glib::timeout_add_local(Duration::from_millis(1500), move || {
+        glib::timeout_add_local(Duration::from_millis(1200), move || {
             st.poll_log();
             glib::ControlFlow::Continue
         });
     }
-    // Arka plan proxy tespiti (2 sn)
+    // Arka plan proxy tespiti + sayaç tazeleme
     {
         let st = state.clone();
         glib::timeout_add_local(Duration::from_millis(2000), move || {
             st.refresh_external();
+            glib::ControlFlow::Continue
+        });
+    }
+    // Sıfır sızıntı durumu tazeleme
+    {
+        let st = state.clone();
+        glib::timeout_add_local(Duration::from_millis(4000), move || {
+            if st.stack.visible_child_name().as_deref() == Some("sifir") {
+                st.update_security();
+            }
             glib::ControlFlow::Continue
         });
     }
