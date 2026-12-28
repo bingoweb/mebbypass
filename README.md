@@ -2,7 +2,7 @@
 
 # 🛰️ mebbypass
 
-[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.11.4-blue)](#)
+[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.11.5-blue)](#)
 [![rust](https://img.shields.io/badge/Rust-1.80%2B-informational?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![platform](https://img.shields.io/badge/platform-Pardus%20ETAP%2023%20%7C%20Debian%2012-green)](#)
 [![arayüz](https://img.shields.io/badge/aray%C3%BCz-GTK3-purple)](#)
@@ -53,7 +53,7 @@ testi** (boş SNI, DoT, QUIC, ECH, IPv6…).
 ## 📦 Kurulum (.deb)
 
 ```bash
-sudo dpkg -i mebbypass_0.11.4-1_amd64.deb
+sudo dpkg -i mebbypass_0.11.5-1_amd64.deb
 sudo apt-get install -f   # eksik bağımlılık varsa tamamlar
 ```
 
@@ -137,6 +137,12 @@ bilgisayarlar en geç ~15 saniye içinde güncellenir. Günlük:
 `/var/log/mebbypass-guncelle.log`. Elle denetim: `sudo mebbypass --guncelle`.
 
 ## 🗒️ Sürüm notları
+
+**0.11.5 — Wake-on-LAN yeniden çalışıyor**
+
+- Sıfır sızıntı duvarı `wakeonlan` ve `gwakeonlan` paketlerini kesiyordu.
+  Uyandırma paketi (UDP 9) artık yalnız yerel ağa çıkabilir; internete çıkış
+  kuralları değişmedi.
 
 **0.11.0 — Yeni arayüz ve arayüzden ayarlar**
 

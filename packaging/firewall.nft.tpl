@@ -12,6 +12,8 @@ table inet mebbypass {
     ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } tcp dport 53 accept
     ip6 daddr fe80::/10 udp dport 53 accept
     udp dport 123 accept
+    # Wake-on-LAN: uyandirma paketi yalniz yerel aga (yayin adresi dahil).
+    ip daddr { 255.255.255.255, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } udp dport 9 accept
     ip daddr 179.198.221.105 tcp dport 443 accept
     meta mark 1 ip daddr { 8.8.8.8, 8.4.4.4, 1.1.1.1, 1.0.0.1 } tcp dport 443 accept
     meta mark 1 ip daddr { 103.21.244.0/22, 103.22.200.0/22, 103.31.4.0/22, 104.16.0.0/13, 104.24.0.0/14, 108.162.192.0/18, 131.0.72.0/22, 141.101.64.0/18, 162.158.0.0/15, 172.64.0.0/13, 173.245.48.0/20, 188.114.96.0/20, 190.93.240.0/20, 197.234.240.0/22, 198.41.128.0/17 } tcp dport 443 accept
