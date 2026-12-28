@@ -2,8 +2,8 @@
 
 # 🛰️ mebbypass
 
-[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.11.5-blue)](#)
-[![rust](https://img.shields.io/badge/Rust-1.80%2B-informational?logo=rust&logoColor=white)](https://www.rust-lang.org)
+[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.11.6-blue)](#)
+[![rust](https://img.shields.io/badge/Rust-1.88%2B-informational?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![platform](https://img.shields.io/badge/platform-Pardus%20ETAP%2023%20%7C%20Debian%2012-green)](#)
 [![arayüz](https://img.shields.io/badge/aray%C3%BCz-GTK3-purple)](#)
 [![lisans](https://img.shields.io/badge/lisans-MIT-yellow)](LICENSE)
@@ -53,7 +53,7 @@ testi** (boş SNI, DoT, QUIC, ECH, IPv6…).
 ## 📦 Kurulum (.deb)
 
 ```bash
-sudo dpkg -i mebbypass_0.11.5-1_amd64.deb
+sudo dpkg -i mebbypass_0.11.6-1_amd64.deb
 sudo apt-get install -f   # eksik bağımlılık varsa tamamlar
 ```
 
@@ -138,11 +138,77 @@ bilgisayarlar en geç ~15 saniye içinde güncellenir. Günlük:
 
 ## 🗒️ Sürüm notları
 
+**0.11.6 — Kaynak denetimi düzeltmeleri**
+
+Bu sürüm, kaynak ağacı ve dağıtım paketi üzerinde yapılan denetimin bulgularını giderir.
+
+- Paketleyicideki metin dönüştürme hatası giderildi. Önceden belgeler paketlenirken
+  CRLF içeren dosyaların satır sonları ikiye katlanıyor, LF içeren dosyaların ise
+  son baytı düşüyordu (README'nin son satır sonu, bazı belgelerin son harfi).
+  Artık yalnızca CRLF çifti ve CR dizisinden sonra gelen LF tek LF olur; diğer
+  baytlar ve dosya sonu korunur, işlem iki kez uygulansa da sonuç değişmez.
+  `control` belgesi de aynı yoldan geçer.
+- Lisans bildirimi pakete eklendi. `/usr/share/doc/mebbypass/copyright` artık
+  Debian telif biçiminde telif sahibini, MIT izin metnini ve garanti reddini
+  eksiksiz içerir; `LICENSE` dosyası ve üçüncü taraf bileşen listesi de belge
+  dizinine kopyalanır.
+- Belgelenen en düşük Rust sürümü 1.88 olarak düzeltildi ve `Cargo.toml` içine
+  `rust-version = "1.88"` eklendi. README rozeti, manifest ve CI denetimi aynı
+  sürümü gösterir.
+- Paketleyici doğrulaması güçlendirildi. Paket diske yazıldıktan sonra bağımsız
+  okuyucuyla baştan sona açılır; eksik son üye, artık bayt, yanlış mimari, eski
+  sürüm kaydı, eksik belge ve özeti tutmayan program reddedilir. Derleme çıktısının
+  x86-64 ELF olduğu ve paket içindeki programın SHA-256 özetinin derleme çıktısıyla
+  aynı olduğu denetlenir.
+- Paketleme tekrarlanabilir hale getirildi. `SOURCE_DATE_EPOCH` tanımlıysa arşiv
+  zaman damgası sabit kalır; paketleyici `.deb` yanında aynı biçimde `.sha256`
+  yan dosyasını da üretir.
+- Arayüz renkleri WCAG AA kontrastına göre düzeltildi. Sürüm metni, etkin durum
+  etiketi, ikincil metinler, yeşil rozetler ve degrade zeminli düğme ile başlıklar
+  artık 4,5:1 altında kalmıyor. Odaklanılan düğme, giriş ve menü öğeleri belirgin
+  bir odak halkası gösteriyor.
+- Pencere dar ekranlara sığar duruma geldi. En küçük pencere 600×440, varsayılan
+  boyut ekranın kullanılabilir alanına göre küçülür, sayfalar kendi içinde
+  kaydırılır; günlükte klavyeyle sona ulaşmak için pencere taşınmaz.
+- Gömülü stil ayrıştırılamazsa arayüz varsayılan temayla açılır ve günlüğe
+  kişisel veri içermeyen tek bir tanı satırı yazılır.
+- Arayüz kodu sayfa başına ayrı oluşturma işlevlerine bölündü; düğme etiketleri,
+  odak sırası ve görünür durumlar korundu.
+- Satır sonu regresyon tablosu, belge ve paket doğrulama, lisans, sürüm tutarlılığı
+  ve arayüz kontrastı için otomatik testler eklendi; GitHub CI her itmede testleri
+  ve en düşük Rust sürümü denetimini çalıştırır.
+
 **0.11.5 — Wake-on-LAN yeniden çalışıyor**
 
 - Sıfır sızıntı duvarı `wakeonlan` ve `gwakeonlan` paketlerini kesiyordu.
   Uyandırma paketi (UDP 9) artık yalnız yerel ağa çıkabilir; internete çıkış
   kuralları değişmedi.
+
+**0.11.4 — Sıfır Sızıntı durum denetimi kullanıcı yetkisiyle çalışır**
+
+- Sıfır Sızıntı sayfası güvenlik duvarı durumunu artık `nft` komutuyla değil
+  `systemctl is-active mebbypass-firewall.service` ile okur; `getcap` yolu
+  bulunamazsa sırasıyla `/usr/sbin/getcap`, `/sbin/getcap` ve `getcap` denenir.
+  Böylece sayfa yönetici yetkisi istemeden doğru durumu gösterir.
+
+**0.11.3 — Relay listesi ve ayar stilleri düzeltildi**
+
+- Relay uçları listesi `ListBox` yerine düzenli satırlardan oluşan bir kutuya
+  taşındı; her satır kendi çerçevesiyle görünür.
+- Port ve parça boyu sayı alanları ile relay listesi yeni stillerini aldı;
+  sistem proxy'si anahtarı artık durdurulmuşken de kullanılabilir.
+
+**0.11.2 — Arayüz sayfa geçiş zamanlaması düzeltildi**
+
+- Açılışta sayfa gösterme çağrısı pencerenin görünmesinden sonraya alındı;
+  etkin sayfa ve yan menü işareti pencere görünmeden önce doğru kuruluyor.
+
+**0.11.1 — Arayüz rötuşları: son etkinlik kartı ve başlık boşluğu**
+
+- Genel Bakış sayfasına son altı günlük satırını gösteren "Son Etkinlik" kartı
+  eklendi; çalışma anında gelen günlük satırlarıyla canlı güncellenir.
+- Durum başlığı ile durum etiketi arasındaki boşluk ayarlandı ve
+  `MEBBYPASS_GUI_PAGE` ortam değişkeniyle açılış sayfası seçilebilir oldu.
 
 **0.11.0 — Yeni arayüz ve arayüzden ayarlar**
 
@@ -302,12 +368,44 @@ bilgisayarlar en geç ~15 saniye içinde güncellenir. Günlük:
 
 ## 🧪 Geliştirme
 
+En düşük desteklenen Rust sürümü **1.88**'dir (`Cargo.toml` içinde
+`rust-version = "1.88"`). Kilitli bağımlılıklarla denetim:
+
+```bash
+rustup toolchain install 1.88.0   # bir kez
+cargo +1.88.0 check --locked --all-targets
+cargo +1.88.0 test --locked
+```
+
+Derleme, test ve paketleme:
+
 ```bash
 cargo check --bin mebbypass
+cargo test --locked                # paketleyici ve arayüz testleri
 cargo build --release --bin mebbypass
-cargo run --bin paketle            # dist/mebbypass_<sürüm>-1_amd64.deb
+SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) cargo run --locked --bin paketle
 ```
+
+`paketle` üç çıktı üretir: `dist/mebbypass_<sürüm>-1_amd64.deb`, aynı adlı
+`.deb.sha256` yan dosyası ve konsolda SHA-256 özeti. Yan dosyanın biçimi
+`sha256sum` ile uyumludur: `<64 haneli küçük harfli özet>  <dosya adı>` ve sonunda
+tek satır sonu. GitHub sürümüne `.deb` ile birlikte bu yan dosya da yüklenir;
+otomatik güncelleyici özeti iki yoldan doğrular.
+
+Paketleyici çıktıyı önce geçici dosyaya yazıp diske yazılan dosyayı bağımsız
+okuyucuyla (ar + gzip + tar) açar; `control`, belgeler, sembolik bağlantılar,
+x86-64 ELF başlığı ve programın SHA-256 özeti tutmazsa hata verir ve paketi
+yerine koymaz. Zaman damgası `SOURCE_DATE_EPOCH` verilmişse ondan alınır ve aynı
+girdilerle iki temiz dizinde bayt bayt aynı paket üretilir; verilmezse sistem
+saati kullanılır.
 
 Pardus ETAP 23 / Debian 12 hedefi için `libgtk-3-dev` ve `libdbus-1-dev`
 başlıkları gerekir. Uç işçisi `edge/src/index.js` (Cloudflare Worker)
-platform gereği JavaScript'tir; `wrangler deploy` ile yayımlanır.
+platform gereği JavaScript'tir; `wrangler deploy` ile yayımlanır. GitHub CI
+(`.github/workflows/ci.yml`) her itmede testleri ve 1.88 sürüm denetimini çalıştırır.
+
+Paketteki `usr/share/doc/mebbypass/copyright` yalnızca mebbypass kaynak kodunun
+MIT telif, izin ve garanti reddi metnini içerir. İkili, `Cargo.lock` içindeki
+üçüncü taraf Rust paketlerini statik olarak bağlar; bu bileşenlerin adları,
+sürümleri ve lisansları `usr/share/doc/mebbypass/THIRD-PARTY.md` dosyasında
+listelenir, tam lisans metinleri kendi paket kayıtlarında bulunur.

@@ -29,11 +29,11 @@ window.mbp-win { background-color: #eef2f7; color: #0f172a; }
   background-color: #101827;
   color: #cbd5e1;
   padding: 18px 12px;
-  min-width: 210px;
+  min-width: 190px;
 }
 .mbp-brand { padding: 4px 8px 18px 8px; }
 .mbp-logo {
-  background-image: linear-gradient(135deg, #2563eb, #0ea5e9);
+  background-image: linear-gradient(135deg, #1d4ed8, #0369a1);
   color: #ffffff;
   border-radius: 10px;
   font-weight: 800;
@@ -55,12 +55,12 @@ window.mbp-win { background-color: #eef2f7; color: #0f172a; }
 }
 .mbp-nav:hover { background-color: rgba(255,255,255,0.07); color: #ffffff; }
 .mbp-nav.mbp-nav-active { background-color: #2563eb; color: #ffffff; }
-.mbp-ver { color: #64748b; font-size: 11px; padding: 8px; }
+.mbp-ver { color: #94a3b8; font-size: 11px; padding: 8px; }
 
 .mbp-content { padding: 22px 26px; }
 .mbp-h1 { font-size: 22px; font-weight: 800; color: #0f172a; }
 .mbp-h2 { font-size: 13px; font-weight: 700; color: #0f172a; }
-.mbp-muted { color: #64748b; font-size: 12px; }
+.mbp-muted { color: #475569; font-size: 12px; }
 .mbp-card {
   background-color: #ffffff;
   border: 1px solid #dbe3ee;
@@ -68,7 +68,7 @@ window.mbp-win { background-color: #eef2f7; color: #0f172a; }
   padding: 16px 18px;
 }
 .mbp-hero {
-  background-image: linear-gradient(135deg, #1d4ed8, #0ea5e9);
+  background-image: linear-gradient(135deg, #1d4ed8, #0369a1);
   border-radius: 16px;
   padding: 20px 22px;
   color: #ffffff;
@@ -82,11 +82,11 @@ window.mbp-win { background-color: #eef2f7; color: #0f172a; }
   font-weight: 700;
   font-size: 12px;
   color: #ffffff;
-  background-color: #16a34a;
+  background-color: #15803d;
 }
-.mbp-pill.mbp-pill-off { background-color: rgba(255,255,255,0.25); }
+.mbp-pill.mbp-pill-off { background-color: rgba(15,23,42,0.55); }
 .mbp-btn-primary {
-  background-image: linear-gradient(135deg, #2563eb, #0ea5e9);
+  background-image: linear-gradient(135deg, #1d4ed8, #0369a1);
   color: #ffffff;
   border: none;
   border-radius: 10px;
@@ -94,7 +94,8 @@ window.mbp-win { background-color: #eef2f7; color: #0f172a; }
   font-weight: 700;
   box-shadow: none;
 }
-.mbp-btn-primary:hover { background-image: linear-gradient(135deg, #1d4ed8, #0284c7); }
+.mbp-btn-primary:hover { background-image: linear-gradient(135deg, #1e40af, #075985); }
+.mbp-btn-primary:focus, .mbp-btn-ghost:focus, .mbp-nav:focus, .mbp-entry:focus, .mbp-spin:focus { box-shadow: 0 0 0 2px #1d4ed8, 0 0 0 4px #bfdbfe; }
 .mbp-btn-primary:disabled { opacity: 0.45; }
 .mbp-btn-ghost {
   background-color: #ffffff;
@@ -114,7 +115,7 @@ window.mbp-win { background-color: #eef2f7; color: #0f172a; }
   padding: 12px 14px;
 }
 .mbp-chip-val { font-size: 18px; font-weight: 800; color: #0f172a; }
-.mbp-chip-lbl { font-size: 11px; color: #64748b; }
+.mbp-chip-lbl { font-size: 11px; color: #475569; }
 .mbp-row { padding: 9px 0; }
 .mbp-relay-row {
   background-color: #f8fafc;
@@ -133,7 +134,7 @@ window.mbp-win { background-color: #eef2f7; color: #0f172a; }
 .mbp-spin entry { background-color: #ffffff; color: #0f172a; border: none; }
 .mbp-spin button { background-color: #f1f5f9; color: #0f172a; border: none; }
 .mbp-row-title { font-weight: 600; font-size: 13px; color: #0f172a; }
-.mbp-row-sub { font-size: 11px; color: #64748b; }
+.mbp-row-sub { font-size: 11px; color: #475569; }
 .mbp-badge {
   border-radius: 999px;
   padding: 3px 12px;
@@ -142,7 +143,7 @@ window.mbp-win { background-color: #eef2f7; color: #0f172a; }
   color: #ffffff;
   background-color: #dc2626;
 }
-.mbp-badge.mbp-badge-ok { background-color: #16a34a; }
+.mbp-badge.mbp-badge-ok { background-color: #15803d; }
 .mbp-entry {
   border-radius: 9px;
   border: 1px solid #cbd5e1;
@@ -159,18 +160,53 @@ window.mbp-win { background-color: #eef2f7; color: #0f172a; }
   padding: 12px;
   border-radius: 10px;
 }
-.mbp-status-ok { color: #16a34a; font-weight: 700; font-size: 12px; }
+.mbp-status-ok { color: #15803d; font-weight: 700; font-size: 12px; }
 .mbp-status-err { color: #dc2626; font-weight: 700; font-size: 12px; }
 "#;
 
-fn load_css() {
+/// Stil yüklenemezse GTK'nın varsayılan teması kullanılabilir kalır. Tanı kaydı
+/// tek satırdır ve kullanıcı adı, yol ya da dosya adı içermez.
+const CSS_ERROR_NOTE: &str =
+    "[gui] stil ayrıştırma hatası: gömülü stil okunamadı, varsayılan tema kullanılıyor";
+
+fn load_css() -> Result<(), String> {
     let prov = gtk::CssProvider::new();
-    if prov.load_from_data(CSS.as_bytes()).is_err() {
-        return;
+    prov.load_from_data(CSS.as_bytes())
+        .map_err(|_| CSS_ERROR_NOTE.to_string())?;
+    let screen = gdk::Screen::default().ok_or_else(|| CSS_ERROR_NOTE.to_string())?;
+    gtk::StyleContext::add_provider_for_screen(&screen, &prov, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    Ok(())
+}
+
+/// Pencere en küçük ölçüsü: 800×600 kullanılabilir alana başlık çubuğuyla sığar.
+const MIN_WIN_WIDTH: i32 = 600;
+const MIN_WIN_HEIGHT: i32 = 440;
+const DEFAULT_WIN_WIDTH: i32 = 960;
+const DEFAULT_WIN_HEIGHT: i32 = 660;
+
+/// Varsayılan pencere ölçüsü; ekranın kullanılabilir alanı darsa küçülür.
+fn default_window_size() -> (i32, i32) {
+    let (mut w, mut h) = (DEFAULT_WIN_WIDTH, DEFAULT_WIN_HEIGHT);
+    if let Some(display) = gdk::Display::default() {
+        if let Some(monitor) = display.primary_monitor() {
+            let area = monitor.workarea();
+            w = w.min(area.width() - 40).max(MIN_WIN_WIDTH);
+            h = h.min(area.height() - 80).max(MIN_WIN_HEIGHT);
+        }
     }
-    if let Some(screen) = gdk::Screen::default() {
-        gtk::StyleContext::add_provider_for_screen(&screen, &prov, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-    }
+    (w, h)
+}
+
+/// Sayfa içeriğini kaydırılabilir kaba alır; dar pencerede ve büyük yazıda
+/// içerik taşmak yerine kaydırılır.
+fn scroll_page(page: &gtk::Box) -> gtk::ScrolledWindow {
+    let sw = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    sw.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+    sw.set_shadow_type(gtk::ShadowType::None);
+    sw.set_hexpand(true);
+    sw.set_vexpand(true);
+    sw.add(page);
+    sw
 }
 
 fn btn(text: &str, icon: Option<&str>, class: &str) -> gtk::Button {
@@ -942,85 +978,23 @@ fn handle_msg(st: &Rc<UiState>, msg: UiMsg) -> glib::ControlFlow {
     glib::ControlFlow::Continue
 }
 
-pub fn run() {
-    if !system::acquire_gui_lock() {
-        eprintln!("mebbypass arayüzü zaten açık.");
-        eprintln!("Açık pencereyi kullanın ya da tepsi simgesine tıklayın.");
-        return;
-    }
-    if gtk::init().is_err() {
-        eprintln!("GTK arayüzü kullanılamıyor: ekran açılamadı.");
-        system::release_gui_lock();
-        return;
-    }
-    load_css();
+struct GenelPage {
+    page: gtk::Box,
+    status_big: gtk::Label,
+    status_sub: gtk::Label,
+    status_icon: gtk::Image,
+    pill: gtk::Label,
+    btn_start: gtk::Button,
+    btn_stop: gtk::Button,
+    btn_tani: gtk::Button,
+    chip_port: gtk::Label,
+    chip_mode: gtk::Label,
+    chip_relay: gtk::Label,
+    chip_doh: gtk::Label,
+    tail_label: gtk::Label,
+}
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio çalışma zamanı");
-    let rt_handle = rt.handle().clone();
-
-    let window = gtk::Window::new(gtk::WindowType::Toplevel);
-    window.set_title("mebbypass");
-    window.set_default_size(960, 660);
-    window.set_size_request(860, 580);
-    window.set_position(gtk::WindowPosition::Center);
-    window.style_context().add_class("mbp-win");
-
-    let header = gtk::HeaderBar::new();
-    header.set_show_close_button(true);
-    header.set_title(Some("mebbypass"));
-    header.set_subtitle(Some("MEB bypass proxy"));
-    window.set_titlebar(Some(&header));
-
-    let root = gtk::Box::new(Orientation::Horizontal, 0);
-    window.add(&root);
-
-    // ------------------------------------------------------------ yan menü
-    let side = gtk::Box::new(Orientation::Vertical, 2);
-    side.style_context().add_class("mbp-side");
-    root.pack_start(&side, false, false, 0);
-
-    let brand = gtk::Box::new(Orientation::Horizontal, 10);
-    brand.style_context().add_class("mbp-brand");
-    let logo = label("M", "mbp-logo");
-    brand.pack_start(&logo, false, false, 0);
-    let brand_txt = gtk::Box::new(Orientation::Vertical, 0);
-    brand_txt.pack_start(&label("mebbypass", "mbp-brand-title"), false, false, 0);
-    brand_txt.pack_start(&label("gizli tünel proxy", "mbp-brand-sub"), false, false, 0);
-    brand.pack_start(&brand_txt, false, false, 0);
-    side.pack_start(&brand, false, false, 0);
-
-    let stack = gtk::Stack::new();
-    stack.set_hexpand(true);
-    stack.set_vexpand(true);
-    stack.set_transition_type(gtk::StackTransitionType::Crossfade);
-    stack.set_transition_duration(160);
-
-    let mut nav_btns: Vec<(gtk::Button, &'static str)> = Vec::new();
-    for (icon, text, name) in [
-        ("go-home-symbolic", "Genel Bakış", "genel"),
-        ("network-transmit-receive-symbolic", "Tünel & Relay", "tunel"),
-        ("security-high-symbolic", "Sıfır Sızıntı", "sifir"),
-        ("utilities-terminal-symbolic", "Günlük", "gunluk"),
-    ] {
-        let b = gtk::Button::new();
-        let bx = gtk::Box::new(Orientation::Horizontal, 10);
-        bx.pack_start(&gtk::Image::from_icon_name(Some(icon), gtk::IconSize::Menu), false, false, 0);
-        bx.pack_start(&gtk::Label::new(Some(text)), false, false, 0);
-        b.add(&bx);
-        b.style_context().add_class("mbp-nav");
-        b.set_relief(gtk::ReliefStyle::None);
-        nav_btns.push((b.clone(), name));
-        side.pack_start(&b, false, false, 0);
-    }
-    let spacer = gtk::Box::new(Orientation::Vertical, 0);
-    spacer.set_vexpand(true);
-    side.pack_end(&spacer, true, true, 0);
-    side.pack_end(&label(&format!("v{VERSION} · taylansoylu.tech"), "mbp-ver"), false, false, 0);
-
-    // ------------------------------------------------------------ GENEL
+fn build_genel_page() -> GenelPage {
     let p_genel = gtk::Box::new(Orientation::Vertical, 0);
     p_genel.style_context().add_class("mbp-content");
     p_genel.pack_start(&label("Genel Bakış", "mbp-h1"), false, false, 0);
@@ -1048,6 +1022,7 @@ pub fn run() {
     top_row.pack_start(&pill, false, false, 0);
     hero_txt.pack_start(&top_row, false, false, 0);
     let status_sub = label("Başlat'a basın — 8080 doluysa yedek port otomatik seçilir", "mbp-hero-sub");
+    status_sub.set_line_wrap(true);
     hero_txt.pack_start(&status_sub, false, false, 0);
     hero.pack_start(&hero_txt, true, true, 0);
     p_genel.pack_start(&hero, false, false, 0);
@@ -1076,9 +1051,39 @@ pub fn run() {
     tail_label.set_line_wrap(true);
     tail_label.set_selectable(true);
     c_tail.pack_start(&tail_label, false, false, 0);
-    stack.add_named(&p_genel, "genel");
 
-    // ------------------------------------------------------------ TÜNEL & RELAY
+    GenelPage {
+        page: p_genel,
+        status_big,
+        status_sub,
+        status_icon,
+        pill,
+        btn_start,
+        btn_stop,
+        btn_tani,
+        chip_port,
+        chip_mode,
+        chip_relay,
+        chip_doh,
+        tail_label,
+    }
+}
+
+struct TunelPage {
+    page: gtk::Box,
+    sw_all: gtk::Switch,
+    relays_box: gtk::Box,
+    relay_entry: gtk::Entry,
+    relay_status: gtk::Label,
+    btn_add: gtk::Button,
+    btn_save: gtk::Button,
+    port: gtk::SpinButton,
+    chunk: gtk::SpinButton,
+    sw_system: gtk::Switch,
+    sw_auto: gtk::Switch,
+}
+
+fn build_tunel_page() -> TunelPage {
     let p_tunel = gtk::Box::new(Orientation::Vertical, 0);
     p_tunel.style_context().add_class("mbp-content");
     p_tunel.pack_start(&label("Tünel & Relay", "mbp-h1"), false, false, 0);
@@ -1093,12 +1098,12 @@ pub fn run() {
     let mode_txt = gtk::Box::new(Orientation::Vertical, 2);
     mode_txt.set_hexpand(true);
     mode_txt.pack_start(&label("Tüm HTTPS trafiği tünelden geçir", "mbp-row-title"), false, false, 0);
-    mode_txt.pack_start(
-        &label("Kapatılırsa yalnızca engelli siteler tünele alınır; açıkken her bağlantı korunur.", "mbp-row-sub"),
-        false,
-        false,
-        0,
+    let mode_sub = label(
+        "Kapatılırsa yalnızca engelli siteler tünele alınır; açıkken her bağlantı korunur.",
+        "mbp-row-sub",
     );
+    mode_sub.set_line_wrap(true);
+    mode_txt.pack_start(&mode_sub, false, false, 0);
     let sw_all = gtk::Switch::new();
     sw_all.set_valign(gtk::Align::Center);
     mode_row.pack_start(&mode_txt, true, true, 0);
@@ -1152,21 +1157,54 @@ pub fn run() {
     let sw_auto = gtk::Switch::new();
     sw_auto.set_active(system::autostart_enabled());
     sw_auto.set_halign(gtk::Align::Start);
-    grid.attach(&label("Yerel port (doluysa yedek seçilir)", "mbp-row-title"), 0, 0, 1, 1);
+    let grid_label = |text: &str| {
+        let l = label(text, "mbp-row-title");
+        l.set_line_wrap(true);
+        l
+    };
+    grid.attach(&grid_label("Yerel port (doluysa yedek seçilir)"), 0, 0, 1, 1);
     grid.attach(&port, 1, 0, 1, 1);
-    grid.attach(&label("ClientHello parça boyu (0 = kapalı)", "mbp-row-title"), 0, 1, 1, 1);
+    grid.attach(&grid_label("ClientHello parça boyu (0 = kapalı)"), 0, 1, 1, 1);
     grid.attach(&chunk, 1, 1, 1, 1);
-    grid.attach(&label("Sistem proxy'sini otomatik ayarla", "mbp-row-title"), 0, 2, 1, 1);
+    grid.attach(&grid_label("Sistem proxy'sini otomatik ayarla"), 0, 2, 1, 1);
     grid.attach(&sw_system, 1, 2, 1, 1);
-    grid.attach(&label("Açılışta otomatik başlat", "mbp-row-title"), 0, 3, 1, 1);
+    grid.attach(&grid_label("Açılışta otomatik başlat"), 0, 3, 1, 1);
     grid.attach(&sw_auto, 1, 3, 1, 1);
     c_conn.pack_start(&grid, false, false, 0);
-    let chint = label("Port ve parça boyu bir sonraki başlatmada geçerli olur; relay ve gizlilik kipi kaydedince hemen uygulanır.", "mbp-muted");
+    let chint = label(
+        "Port ve parça boyu bir sonraki başlatmada geçerli olur; relay ve gizlilik kipi kaydedince hemen uygulanır.",
+        "mbp-muted",
+    );
     chint.set_line_wrap(true);
     c_conn.pack_start(&chint, false, false, 0);
-    stack.add_named(&p_tunel, "tunel");
 
-    // ------------------------------------------------------------ SIFIR SIZINTI
+    TunelPage {
+        page: p_tunel,
+        sw_all,
+        relays_box,
+        relay_entry,
+        relay_status,
+        btn_add,
+        btn_save,
+        port,
+        chunk,
+        sw_system,
+        sw_auto,
+    }
+}
+
+struct SifirPage {
+    page: gtk::Box,
+    fw_badge: gtk::Label,
+    fw_note: gtk::Label,
+    btn_fw: gtk::Button,
+    btn_fw_ref: gtk::Button,
+    cap_badge: gtk::Label,
+    ff_badge: gtk::Label,
+    chrome_badge: gtk::Label,
+}
+
+fn build_sifir_page() -> SifirPage {
     let p_sifir = gtk::Box::new(Orientation::Vertical, 0);
     p_sifir.style_context().add_class("mbp-content");
     p_sifir.pack_start(&label("Sıfır Sızıntı", "mbp-h1"), false, false, 0);
@@ -1191,13 +1229,16 @@ pub fn run() {
     fw_row.pack_start(&btn_fw, false, false, 0);
     fw_row.pack_end(&btn_fw_ref, false, false, 0);
     c_fw.pack_start(&fw_row, false, false, 0);
-    let fwhint = label("Duvar, proxy kapansa bile doğrudan interneti kapalı tutar. Açıp kapatmak yönetici (polkit) izni ister.", "mbp-muted");
+    let fwhint = label(
+        "Duvar, proxy kapansa bile doğrudan interneti kapalı tutar. Açıp kapatmak yönetici (polkit) izni ister.",
+        "mbp-muted",
+    );
     fwhint.set_line_wrap(true);
     c_fw.pack_start(&fwhint, false, false, 0);
 
     let c_layers = card(&p_sifir, 0);
     c_layers.pack_start(&label("Koruma katmanları", "mbp-h2"), false, false, 0);
-    let mut sec_refs: Vec<(gtk::Label, gtk::Label, &str)> = Vec::new();
+    let mut badges: Vec<gtk::Label> = Vec::new();
     let layers = [
         ("Soket işareti (SO_MARK)", "Tünel ve DoH soketleri işaretli; işaretsiz hiçbir soket Cloudflare/DoH uçlarına çıkamaz."),
         ("Firefox sıfır sızıntı politikası", "WebRTC, TURN, DoH, HTTP/3, DNS/bağlantı ön okuma kapalı; proxy düşünce doğrudan bağlanma yok."),
@@ -1218,11 +1259,11 @@ pub fn run() {
         row.pack_start(&txt, true, true, 0);
         row.pack_end(&badge, false, false, 0);
         c_layers.pack_start(&row, false, false, 0);
-        sec_refs.push((badge, gtk::Label::new(None), title));
+        badges.push(badge);
     }
-    let (cap_badge, _, _) = sec_refs.remove(0);
-    let (ff_badge, _, _) = sec_refs.remove(0);
-    let (chrome_badge, _, _) = sec_refs.remove(0);
+    let chrome_badge = badges.pop().expect("chrome rozeti");
+    let ff_badge = badges.pop().expect("firefox rozeti");
+    let cap_badge = badges.pop().expect("SO_MARK rozeti");
     let blocked = label(
         "Kapalı olan sızıntı yolları: doğrudan HTTP/HTTPS, QUIC/HTTP3 (UDP 443), WebRTC/STUN/TURN, IPv6, keyfi portlar, işaretsiz DoH.",
         "mbp-muted",
@@ -1230,9 +1271,27 @@ pub fn run() {
     blocked.set_line_wrap(true);
     blocked.set_margin_top(6);
     c_layers.pack_start(&blocked, false, false, 0);
-    stack.add_named(&p_sifir, "sifir");
 
-    // ------------------------------------------------------------ GÜNLÜK
+    SifirPage {
+        page: p_sifir,
+        fw_badge,
+        fw_note,
+        btn_fw,
+        btn_fw_ref,
+        cap_badge,
+        ff_badge,
+        chrome_badge,
+    }
+}
+
+struct GunlukPage {
+    page: gtk::Box,
+    log_view: gtk::TextView,
+    log_hint: gtk::Label,
+    clear_btn: gtk::Button,
+}
+
+fn build_gunluk_page() -> GunlukPage {
     let p_log = gtk::Box::new(Orientation::Vertical, 0);
     p_log.style_context().add_class("mbp-content");
     p_log.pack_start(&label("Günlük", "mbp-h1"), false, false, 0);
@@ -1252,6 +1311,7 @@ pub fn run() {
     let sw = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
     sw.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
     sw.set_shadow_type(gtk::ShadowType::None);
+    sw.set_min_content_height(220);
     sw.add(&log_view);
     c_log.pack_start(&sw, true, true, 0);
     let log_hint = label("Pencere kapatınca tepside sürer", "mbp-muted");
@@ -1261,7 +1321,106 @@ pub fn run() {
     log_btns.pack_start(&log_hint, true, true, 0);
     log_btns.pack_end(&clear_btn, false, false, 0);
     c_log.pack_start(&log_btns, false, false, 0);
-    stack.add_named(&p_log, "gunluk");
+
+    GunlukPage {
+        page: p_log,
+        log_view,
+        log_hint,
+        clear_btn,
+    }
+}
+
+fn build_sidebar() -> (gtk::Box, Vec<(gtk::Button, &'static str)>) {
+    let side = gtk::Box::new(Orientation::Vertical, 2);
+    side.style_context().add_class("mbp-side");
+
+    let brand = gtk::Box::new(Orientation::Horizontal, 10);
+    brand.style_context().add_class("mbp-brand");
+    let logo = label("M", "mbp-logo");
+    brand.pack_start(&logo, false, false, 0);
+    let brand_txt = gtk::Box::new(Orientation::Vertical, 0);
+    brand_txt.pack_start(&label("mebbypass", "mbp-brand-title"), false, false, 0);
+    brand_txt.pack_start(&label("gizli tünel proxy", "mbp-brand-sub"), false, false, 0);
+    brand.pack_start(&brand_txt, false, false, 0);
+    side.pack_start(&brand, false, false, 0);
+
+    let mut nav_btns: Vec<(gtk::Button, &'static str)> = Vec::new();
+    for (icon, text, name) in [
+        ("go-home-symbolic", "Genel Bakış", "genel"),
+        ("network-transmit-receive-symbolic", "Tünel & Relay", "tunel"),
+        ("security-high-symbolic", "Sıfır Sızıntı", "sifir"),
+        ("utilities-terminal-symbolic", "Günlük", "gunluk"),
+    ] {
+        let b = gtk::Button::new();
+        let bx = gtk::Box::new(Orientation::Horizontal, 10);
+        bx.pack_start(&gtk::Image::from_icon_name(Some(icon), gtk::IconSize::Menu), false, false, 0);
+        bx.pack_start(&gtk::Label::new(Some(text)), false, false, 0);
+        b.add(&bx);
+        b.style_context().add_class("mbp-nav");
+        b.set_relief(gtk::ReliefStyle::None);
+        nav_btns.push((b.clone(), name));
+        side.pack_start(&b, false, false, 0);
+    }
+    let spacer = gtk::Box::new(Orientation::Vertical, 0);
+    spacer.set_vexpand(true);
+    side.pack_end(&spacer, true, true, 0);
+    side.pack_end(&label(&format!("v{VERSION} · taylansoylu.tech"), "mbp-ver"), false, false, 0);
+    (side, nav_btns)
+}
+
+pub fn run() {
+    if !system::acquire_gui_lock() {
+        eprintln!("mebbypass arayüzü zaten açık.");
+        eprintln!("Açık pencereyi kullanın ya da tepsi simgesine tıklayın.");
+        return;
+    }
+    if gtk::init().is_err() {
+        eprintln!("GTK arayüzü kullanılamıyor: ekran açılamadı.");
+        system::release_gui_lock();
+        return;
+    }
+    let css_note = load_css().err();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio çalışma zamanı");
+    let rt_handle = rt.handle().clone();
+
+    let window = gtk::Window::new(gtk::WindowType::Toplevel);
+    window.set_title("mebbypass");
+    let (win_w, win_h) = default_window_size();
+    window.set_default_size(win_w, win_h);
+    window.set_size_request(MIN_WIN_WIDTH, MIN_WIN_HEIGHT);
+    window.set_position(gtk::WindowPosition::Center);
+    window.style_context().add_class("mbp-win");
+
+    let header = gtk::HeaderBar::new();
+    header.set_show_close_button(true);
+    header.set_title(Some("mebbypass"));
+    header.set_subtitle(Some("MEB bypass proxy"));
+    window.set_titlebar(Some(&header));
+
+    let root = gtk::Box::new(Orientation::Horizontal, 0);
+    window.add(&root);
+
+    let (side, nav_btns) = build_sidebar();
+    root.pack_start(&side, false, false, 0);
+
+    let stack = gtk::Stack::new();
+    stack.set_hexpand(true);
+    stack.set_vexpand(true);
+    stack.set_transition_type(gtk::StackTransitionType::Crossfade);
+    stack.set_transition_duration(160);
+
+    let genel = build_genel_page();
+    stack.add_named(&scroll_page(&genel.page), "genel");
+    let tunel = build_tunel_page();
+    stack.add_named(&scroll_page(&tunel.page), "tunel");
+    let sifir = build_sifir_page();
+    stack.add_named(&scroll_page(&sifir.page), "sifir");
+    let gunluk = build_gunluk_page();
+    stack.add_named(&scroll_page(&gunluk.page), "gunluk");
 
     root.pack_start(&stack, true, true, 0);
 
@@ -1272,35 +1431,35 @@ pub fn run() {
         window: window.clone(),
         stack,
         nav_btns,
-        status_big,
-        status_sub,
-        status_icon,
-        pill,
-        btn_start: btn_start.clone(),
-        btn_stop: btn_stop.clone(),
-        btn_tani: btn_tani.clone(),
-        chip_port,
-        chip_mode,
-        chip_relay,
-        chip_doh,
-        port,
-        chunk,
-        sw_system,
-        sw_auto,
-        sw_all,
+        status_big: genel.status_big.clone(),
+        status_sub: genel.status_sub.clone(),
+        status_icon: genel.status_icon.clone(),
+        pill: genel.pill.clone(),
+        btn_start: genel.btn_start.clone(),
+        btn_stop: genel.btn_stop.clone(),
+        btn_tani: genel.btn_tani.clone(),
+        chip_port: genel.chip_port.clone(),
+        chip_mode: genel.chip_mode.clone(),
+        chip_relay: genel.chip_relay.clone(),
+        chip_doh: genel.chip_doh.clone(),
+        port: tunel.port.clone(),
+        chunk: tunel.chunk.clone(),
+        sw_system: tunel.sw_system.clone(),
+        sw_auto: tunel.sw_auto.clone(),
+        sw_all: tunel.sw_all.clone(),
         relays: RefCell::new(Vec::new()),
-        relays_box,
-        relay_entry,
-        relay_status,
-        fw_badge,
-        cap_badge,
-        ff_badge,
-        chrome_badge,
-        fw_note,
-        btn_fw,
-        log_view,
-        log_hint,
-        tail_label,
+        relays_box: tunel.relays_box.clone(),
+        relay_entry: tunel.relay_entry.clone(),
+        relay_status: tunel.relay_status.clone(),
+        fw_badge: sifir.fw_badge.clone(),
+        cap_badge: sifir.cap_badge.clone(),
+        ff_badge: sifir.ff_badge.clone(),
+        chrome_badge: sifir.chrome_badge.clone(),
+        fw_note: sifir.fw_note.clone(),
+        btn_fw: sifir.btn_fw.clone(),
+        log_view: gunluk.log_view.clone(),
+        log_hint: gunluk.log_hint.clone(),
+        tail_label: genel.tail_label.clone(),
         tail_lines: RefCell::new(Vec::new()),
         tx: tx.clone(),
         rt: rt_handle,
@@ -1334,13 +1493,13 @@ pub fn run() {
     // Düğmeler ve anahtarlar
     {
         let st = state.clone();
-        btn_start.connect_clicked(move |_| st.on_start());
+        genel.btn_start.connect_clicked(move |_| st.on_start());
         let st = state.clone();
-        btn_stop.connect_clicked(move |_| st.on_stop());
+        genel.btn_stop.connect_clicked(move |_| st.on_stop());
         let st = state.clone();
-        btn_tani.connect_clicked(move |_| st.on_tani());
+        genel.btn_tani.connect_clicked(move |_| st.on_tani());
         let st = state.clone();
-        clear_btn.connect_clicked(move |_| {
+        gunluk.clear_btn.connect_clicked(move |_| {
             if let Some(b) = st.log_view.buffer() {
                 b.set_text("");
             }
@@ -1356,16 +1515,16 @@ pub fn run() {
             glib::Propagation::Proceed
         });
         let st = state.clone();
-        btn_add.connect_clicked(move |_| st.on_relay_add());
+        tunel.btn_add.connect_clicked(move |_| st.on_relay_add());
         let st = state.clone();
         let entry = state.relay_entry.clone();
         entry.connect_activate(move |_| st.on_relay_add());
         let st = state.clone();
-        btn_save.connect_clicked(move |_| st.on_relay_save());
+        tunel.btn_save.connect_clicked(move |_| st.on_relay_save());
         let st = state.clone();
         state.btn_fw.connect_clicked(move |_| st.on_fw_toggle());
         let st = state.clone();
-        btn_fw_ref.connect_clicked(move |_| st.update_security());
+        sifir.btn_fw_ref.connect_clicked(move |_| st.update_security());
         let st = state.clone();
         state.sw_all.connect_state_set(move |_sw, _active| {
             st.relay_status.set_text("Kaydedilmedi — Kaydet'e basın.");
@@ -1389,6 +1548,10 @@ pub fn run() {
     state.refresh_all_settings();
     state.relay_status.set_text("");
     state.update_security();
+    if let Some(note) = &css_note {
+        state.append(&format!("{note}\n"));
+        eprintln!("{note}");
+    }
     state.append("mebbypass arayüzü hazır.\n");
 
     {
@@ -1433,4 +1596,184 @@ pub fn run() {
     gtk::main();
     system::release_gui_lock();
     drop(rt);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WHITE: [f64; 3] = [255.0, 255.0, 255.0];
+
+    fn block(selector: &str) -> &'static str {
+        let key = format!("{selector} {{");
+        let start = CSS.find(&key).unwrap_or_else(|| panic!("seçici yok: {selector}")) + key.len();
+        let end = CSS[start..].find('}').unwrap() + start;
+        &CSS[start..end]
+    }
+
+    fn prop(selector: &str, name: &str) -> &'static str {
+        let prefix = format!("{name}:");
+        block(selector)
+            .split(';')
+            .filter_map(|seg| seg.trim().strip_prefix(&prefix))
+            .next()
+            .unwrap_or_else(|| panic!("{selector} içinde {name} yok"))
+            .trim()
+    }
+
+    fn hexes(value: &str) -> Vec<[f64; 3]> {
+        value
+            .split(|c: char| !(c == '#' || c.is_ascii_hexdigit()))
+            .filter(|t| t.len() == 7 && t.starts_with('#'))
+            .map(|t| {
+                let p = |i: usize| u8::from_str_radix(&t[i..i + 2], 16).unwrap() as f64;
+                [p(1), p(3), p(5)]
+            })
+            .collect()
+    }
+
+    fn rgb(selector: &str, property: &str) -> [f64; 3] {
+        let v = hexes(prop(selector, property));
+        assert_eq!(v.len(), 1, "{selector} {property} tek renk olmalı");
+        v[0]
+    }
+
+    fn gradient_stops(selector: &str) -> Vec<[f64; 3]> {
+        let v = hexes(prop(selector, "background-image"));
+        assert!(v.len() >= 2, "{selector} iki duraklı degrade olmalı");
+        v
+    }
+
+    fn parse_rgba(value: &str) -> ([f64; 3], f64) {
+        let inner = value.trim().trim_start_matches("rgba(").trim_end_matches(')');
+        let p: Vec<f64> = inner.split(',').map(|x| x.trim().parse().unwrap()).collect();
+        ([p[0], p[1], p[2]], p[3])
+    }
+
+    fn linear(c: f64) -> f64 {
+        let s = c / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn luminance(c: [f64; 3]) -> f64 {
+        0.2126 * linear(c[0]) + 0.7152 * linear(c[1]) + 0.0722 * linear(c[2])
+    }
+
+    fn ratio(a: [f64; 3], b: [f64; 3]) -> f64 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    fn blend(fg: [f64; 3], bg: [f64; 3], alpha: f64) -> [f64; 3] {
+        [0, 1, 2].map(|i| fg[i] * alpha + bg[i] * (1.0 - alpha))
+    }
+
+    // ---- K04: WCAG 2.2 AA metin kontrastı (normal metin >= 4.5:1) ----
+
+    #[test]
+    fn version_text_contrast_on_sidebar() {
+        let r = ratio(rgb(".mbp-ver", "color"), rgb(".mbp-side", "background-color"));
+        assert!(r >= 4.5, ".mbp-ver / .mbp-side kontrastı {r:.2} < 4.5");
+        let r = ratio(rgb(".mbp-brand-sub", "color"), rgb(".mbp-side", "background-color"));
+        assert!(r >= 4.5, ".mbp-brand-sub / .mbp-side kontrastı {r:.2} < 4.5");
+    }
+
+    #[test]
+    fn pill_contrast_active_and_off() {
+        let fg = rgb(".mbp-pill", "color");
+        let active = ratio(fg, rgb(".mbp-pill", "background-color"));
+        assert!(active >= 4.5, "etkin durum etiketi kontrastı {active:.2} < 4.5");
+        let (bg, alpha) = parse_rgba(prop(".mbp-pill.mbp-pill-off", "background-color"));
+        for stop in gradient_stops(".mbp-hero") {
+            let r = ratio(fg, blend(bg, stop, alpha));
+            assert!(r >= 4.5, "durmuş durum etiketi degrade ucunda {r:.2} < 4.5");
+        }
+    }
+
+    #[test]
+    fn secondary_texts_reach_threshold_on_real_backgrounds() {
+        let window = rgb(".mbp-win", "background-color");
+        let card = rgb(".mbp-card", "background-color");
+        let relay = rgb(".mbp-relay-row", "background-color");
+        for sel in [".mbp-muted", ".mbp-chip-lbl", ".mbp-row-sub"] {
+            let fg = rgb(sel, "color");
+            for (name, bg) in [("pencere", window), ("kart", card), ("beyaz", WHITE), ("relay satırı", relay)] {
+                let r = ratio(fg, bg);
+                assert!(r >= 4.5, "{sel} / {name} kontrastı {r:.2} < 4.5");
+            }
+        }
+    }
+
+    #[test]
+    fn status_badges_and_labels_reach_threshold() {
+        let r = ratio(rgb(".mbp-status-ok", "color"), WHITE);
+        assert!(r >= 4.5, "başarı etiketi kontrastı {r:.2} < 4.5");
+        let r = ratio(rgb(".mbp-status-err", "color"), WHITE);
+        assert!(r >= 4.5, "hata etiketi kontrastı {r:.2} < 4.5");
+        let badge_fg = rgb(".mbp-badge", "color");
+        let r = ratio(badge_fg, rgb(".mbp-badge", "background-color"));
+        assert!(r >= 4.5, "kapalı rozeti kontrastı {r:.2} < 4.5");
+        let r = ratio(badge_fg, rgb(".mbp-badge.mbp-badge-ok", "background-color"));
+        assert!(r >= 4.5, "açık rozeti kontrastı {r:.2} < 4.5");
+        let r = ratio(
+            rgb(".mbp-nav.mbp-nav-active", "color"),
+            rgb(".mbp-nav.mbp-nav-active", "background-color"),
+        );
+        assert!(r >= 4.5, "etkin menü kontrastı {r:.2} < 4.5");
+    }
+
+    #[test]
+    fn hero_buttons_and_logo_reach_threshold() {
+        let hero_sub = rgb(".mbp-hero-sub", "color");
+        let hero_title = rgb(".mbp-hero-title", "color");
+        for stop in gradient_stops(".mbp-hero") {
+            let r = ratio(hero_title, stop);
+            assert!(r >= 4.5, "hero başlığı degrade ucunda {r:.2} < 4.5");
+            let r = ratio(hero_sub, stop);
+            assert!(r >= 4.5, "hero alt yazısı degrade ucunda {r:.2} < 4.5");
+        }
+        let btn_fg = rgb(".mbp-btn-primary", "color");
+        for sel in [".mbp-btn-primary", ".mbp-btn-primary:hover"] {
+            for stop in gradient_stops(sel) {
+                let r = ratio(btn_fg, stop);
+                assert!(r >= 4.5, "{sel} degrade ucunda {r:.2} < 4.5");
+            }
+        }
+        let logo_fg = rgb(".mbp-logo", "color");
+        for stop in gradient_stops(".mbp-logo") {
+            let r = ratio(logo_fg, stop);
+            assert!(r >= 4.5, "logo degrade ucunda {r:.2} < 4.5");
+        }
+    }
+
+    // ---- K05: pencere en küçük ölçüsü 800×600 kullanılabilir alana sığar ----
+
+    #[test]
+    fn window_minimum_fits_small_screen() {
+        assert!(MIN_WIN_WIDTH + 40 <= 800, "en küçük genişlik 800 px ekrana sığmalı");
+        assert!(MIN_WIN_HEIGHT + 100 <= 600, "en küçük yükseklik başlık çubuğuyla 600 px ekrana sığmalı");
+        assert!(MIN_WIN_WIDTH <= DEFAULT_WIN_WIDTH && MIN_WIN_HEIGHT <= DEFAULT_WIN_HEIGHT);
+        let side_min: i32 = prop(".mbp-side", "min-width").trim_end_matches("px").parse().unwrap();
+        assert!(side_min <= 200, "yan menü dar ekranda yer bırakmalı");
+    }
+
+    // ---- K06: stil hatası tek ve kişisel veri içermeyen tanı kaydı ----
+
+    #[test]
+    fn css_error_note_is_single_sanitized_line() {
+        assert_eq!(CSS_ERROR_NOTE.lines().count(), 1);
+        assert!(!CSS_ERROR_NOTE.contains('"'));
+        for forbidden in ["/", "\\", "~", "tayla", "home", "C:", ".css"] {
+            assert!(
+                !CSS_ERROR_NOTE.to_lowercase().contains(&forbidden.to_lowercase()),
+                "tanı kaydı kişisel veri ya da yol içermemeli: {forbidden}"
+            );
+        }
+        assert!(CSS_ERROR_NOTE.contains("stil"));
+        assert!(CSS_ERROR_NOTE.contains("varsayılan tema"));
+    }
 }
