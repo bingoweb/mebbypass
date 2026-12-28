@@ -322,6 +322,8 @@ struct UiState {
     btn_fw: gtk::Button,
     log_view: gtk::TextView,
     log_hint: gtk::Label,
+    tail_label: gtk::Label,
+    tail_lines: RefCell<Vec<String>>,
     tx: glib::Sender<UiMsg>,
     rt: tokio::runtime::Handle,
     server: Arc<tokio::sync::Mutex<Option<Server>>>,
@@ -376,6 +378,19 @@ impl UiState {
         }
     }
     fn append(&self, text: &str) {
+        for line in text.lines() {
+            let t = line.trim();
+            if !t.is_empty() {
+                let mut tl = self.tail_lines.borrow_mut();
+                tl.push(t.to_string());
+                let n = tl.len();
+                if n > 6 {
+                    tl.drain(0..n - 6);
+                }
+            }
+        }
+        let joined = self.tail_lines.borrow().join("\n");
+        self.tail_label.set_text(&joined);
         let Some(buf) = self.log_view.buffer() else { return };
         buf.insert(&mut buf.end_iter(), text);
         if let Some(mark) = buf.create_mark(None, &buf.end_iter(), false) {
@@ -1007,8 +1022,9 @@ pub fn run() {
     hero.pack_start(&status_icon, false, false, 0);
     let hero_txt = gtk::Box::new(Orientation::Vertical, 3);
     hero_txt.set_hexpand(true);
-    let top_row = gtk::Box::new(Orientation::Horizontal, 10);
+    let top_row = gtk::Box::new(Orientation::Horizontal, 14);
     let status_big = label("Durduruldu", "mbp-hero-title");
+    status_big.set_margin_end(4);
     let pill = label("● DURDURULDU", "mbp-pill");
     pill.set_halign(gtk::Align::Center);
     pill.set_valign(gtk::Align::Center);
@@ -1038,6 +1054,13 @@ pub fn run() {
     let (chip_relay, _) = chip(&chips, "RELAY UCU");
     let (chip_doh, _) = chip(&chips, "DoH OK / HATA");
     p_genel.pack_start(&chips, false, false, 0);
+    let c_tail = card(&p_genel, 0);
+    c_tail.set_margin_top(14);
+    c_tail.pack_start(&label("Son Etkinlik", "mbp-h2"), false, false, 0);
+    let tail_label = label("Henüz etkinlik yok.", "mbp-mono");
+    tail_label.set_line_wrap(true);
+    tail_label.set_selectable(true);
+    c_tail.pack_start(&tail_label, false, false, 0);
     stack.add_named(&p_genel, "genel");
 
     // ------------------------------------------------------------ TÜNEL & RELAY
@@ -1261,6 +1284,8 @@ pub fn run() {
         btn_fw,
         log_view,
         log_hint,
+        tail_label,
+        tail_lines: RefCell::new(Vec::new()),
         tx: tx.clone(),
         rt: rt_handle,
         server,
@@ -1279,6 +1304,11 @@ pub fn run() {
         b.connect_clicked(move |_| st.show_page(name));
     }
     state.show_page("genel");
+    if let Ok(p) = std::env::var("MEBBYPASS_GUI_PAGE") {
+        if ["genel", "tunel", "sifir", "gunluk"].contains(&p.as_str()) {
+            state.show_page(&p);
+        }
+    }
 
     // Tepsi
     let tray_state = TrayState {
