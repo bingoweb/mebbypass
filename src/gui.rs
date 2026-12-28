@@ -352,19 +352,20 @@ struct UiState {
 }
 
 fn firewall_active() -> bool {
-    Command::new("nft")
-        .args(["list", "table", "inet", "mebbypass"])
+    Command::new("systemctl")
+        .args(["is-active", "mebbypass-firewall.service"])
         .output()
-        .map(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "active")
         .unwrap_or(false)
 }
 
 fn cap_ok() -> bool {
-    Command::new("getcap")
-        .arg("/usr/bin/mebbypass")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("cap_net_admin"))
-        .unwrap_or(false)
+    for prog in ["/usr/sbin/getcap", "/sbin/getcap", "getcap"] {
+        if let Ok(o) = Command::new(prog).arg("/usr/bin/mebbypass").output() {
+            return String::from_utf8_lossy(&o.stdout).contains("cap_net_admin");
+        }
+    }
+    false
 }
 
 fn ff_policy_ok() -> bool {
