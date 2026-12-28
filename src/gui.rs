@@ -1303,13 +1303,6 @@ pub fn run() {
         let name = *name;
         b.connect_clicked(move |_| st.show_page(name));
     }
-    state.show_page("genel");
-    if let Ok(p) = std::env::var("MEBBYPASS_GUI_PAGE") {
-        if ["genel", "tunel", "sifir", "gunluk"].contains(&p.as_str()) {
-            state.show_page(&p);
-        }
-    }
-
     // Tepsi
     let tray_state = TrayState {
         tx: tx.clone(),
@@ -1414,6 +1407,12 @@ pub fn run() {
 
     state.refresh_external();
     window.show_all();
+    state.show_page("genel");
+    if let Ok(p) = std::env::var("MEBBYPASS_GUI_PAGE") {
+        if ["genel", "tunel", "sifir", "gunluk"].contains(&p.as_str()) {
+            state.show_page(&p);
+        }
+    }
     gtk::main();
     system::release_gui_lock();
     drop(rt);
