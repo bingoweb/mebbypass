@@ -48,7 +48,7 @@ jobs:
       - name: Rust toolchain
         shell: bash
         run: |
-          rustup toolchain install 1.88.0 --profile minimal
+          rustup toolchain install 1.88.0 --profile minimal --component clippy
           rustup default 1.88.0
       - name: Relay testleri
         run: cargo test --locked --all-targets
