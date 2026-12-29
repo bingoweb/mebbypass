@@ -43,9 +43,9 @@ impl Default for Conf {
             state_dir: "/var/lib/mebbypass-guard".into(),
             log: "/var/log/mebbypass-guard.log".into(),
             probe_urls: vec![
-                "https://tahtapilot-edge.taylansoylu.workers.dev/healthz".into(),
-                "https://tahtapilot-edge.fly.dev/healthz".into(),
                 "https://tahtapilot.taylansoylu.tech/healthz".into(),
+                "https://www.youtube.com/".into(),
+                "https://www.google.com/".into(),
             ],
             proxy_probe_url: "https://tahtapilot-edge.taylansoylu.workers.dev/healthz".into(),
             probe_timeout: 4,
@@ -325,35 +325,130 @@ fn run_as_user(c: &Conf, program: &str, args: &[&str]) -> std::io::Result<std::p
         .output()
 }
 
+/// Yalnızca hedef kullanıcıya ait `mebbypass` süreçlerini PID dosyalarından
+/// bulup sonlandırır (`pkill -f mebbypass` başka süreçleri de vurabilir).
+fn stop_user_proxy(c: &Conf, log: &dyn Fn(&str)) {
+    let mut pids: Vec<i32> = Vec::new();
+    for f in [&c.pid_file, &format!("{}/.mebbypass/mebbypass.lock", c.target_home)] {
+        if let Ok(s) = fs::read_to_string(f) {
+            if let Ok(pid) = s.trim().parse::<i32>() {
+                if pid > 1 && util::pid_alive(pid) && !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+        }
+    }
+    let mut killed = false;
+    for pid in &pids {
+        let cmd = fs::read(format!("/proc/{pid}/cmdline"))
+            .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
+            .unwrap_or_default();
+        use std::os::unix::fs::MetadataExt;
+        let uid = fs::metadata(format!("/proc/{pid}")).map(|m| m.uid()).unwrap_or(u32::MAX);
+        if !cmd.contains("/mebbypass") || uid != c.target_uid {
+            continue;
+        }
+        unsafe {
+            libc::kill(*pid, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while util::pid_alive(*pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        if util::pid_alive(*pid) {
+            unsafe {
+                libc::kill(*pid, libc::SIGKILL);
+            }
+        }
+        killed = true;
+    }
+    let _ = run_as_user(c, "systemctl", &["--user", "stop", "mebbypass.service"]);
+    if killed {
+        log("proxy süreçleri durduruldu");
+    }
+}
+
+/// `.profile` / `.bashrc` üzerinde yalnızca gerçek, kullanıcıya ait dosyada
+/// ve symlink'i izlemeden düzenleme yapar.
+fn safe_edit_owned(path: &Path, uid: u32, edit: impl FnOnce(&str) -> Option<String>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(md) = fs::symlink_metadata(path) else { return false };
+    if !md.file_type().is_file() || md.uid() != uid || md.len() > 2 * 1024 * 1024 {
+        return false;
+    }
+    let Ok(content) = fs::read_to_string(path) else { return false };
+    let Some(new_content) = edit(&content) else { return false };
+    if new_content == content {
+        return false;
+    }
+    let tmp = path.with_extension("mebbypass.tmp");
+    if fs::write(&tmp, &new_content).is_err() {
+        return false;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(md.mode() & 0o7777));
+    unsafe {
+        let c = std::ffi::CString::new(tmp.to_string_lossy().as_bytes()).ok();
+        if let Some(c) = c {
+            libc::chown(c.as_ptr(), uid, md.gid());
+        }
+    }
+    // Hedef bu arada symlink'e çevrilmiş olabilir: rename atomik olsa da
+    // hedefin hâlâ symlink olmadığını son kez doğrula.
+    if fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(true) {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    fs::rename(&tmp, path).is_ok()
+}
+
+/// Kullanıcı NSS veritabanında mebbypass sertifikasını kaldırır; symlink
+/// hedeflerine dokunmaz, sahipliği `chown -hR` ile düzeltir.
+fn clean_nss_db(home: &Path, uid: u32, log: &dyn Fn(&str)) {
+    use std::os::unix::fs::MetadataExt;
+    let pki = home.join(".pki");
+    let db = pki.join("nssdb");
+    for p in [&pki, &db] {
+        match fs::symlink_metadata(p) {
+            Ok(md) if md.file_type().is_dir() && !md.file_type().is_symlink() => {}
+            _ => return,
+        }
+    }
+    let db_s = db.to_string_lossy().to_string();
+    let _ = Command::new("certutil")
+        .args(["-d", &format!("sql:{db_s}"), "-D", "-n", "mebbypass"])
+        .output();
+    let ok_owner = fs::symlink_metadata(&db).map(|m| m.uid() == uid).unwrap_or(false);
+    if !ok_owner {
+        if let Some(user) = passwd_name(uid) {
+            let _ = Command::new("chown")
+                .args(["-hR", &format!("{user}:{user}"), &db_s])
+                .output();
+            log("tarayıcı sertifika deposu sahipliği düzeltildi");
+        }
+    }
+}
+
+fn passwd_name(uid: u32) -> Option<String> {
+    let text = fs::read_to_string("/etc/passwd").ok()?;
+    text.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        if f.len() >= 3 && f[2].parse::<u32>().ok() == Some(uid) && f[0] != "root" {
+            Some(f[0].to_string())
+        } else {
+            None
+        }
+    })
+}
+
+/// Güvenli geri alma: proxy'yi durdurur, sistem ayarlarını ve duvarı kaldırır;
+/// paketi silmez, makinede kalıcı bir yıkım yapmaz. Durum `rolled-back`
+/// işaretiyle kalıcı olur ve nöbetçi yeniden denemez.
 fn rollback(c: &Conf, reason: &str) {
     let log = |msg: &str| rollback_log(c, reason, msg);
 
-    // 1) Proxy'yi nazikçe durdur.
-    if Command::new("pgrep")
-        .args(["-u", &c.target_uid.to_string(), "-f", "mebbypass"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        let _ = Command::new("pkill")
-            .args(["-TERM", "-u", &c.target_uid.to_string(), "-f", "mebbypass"])
-            .output();
-        for _ in 0..10 {
-            let alive = Command::new("pgrep")
-                .args(["-u", &c.target_uid.to_string(), "-f", "mebbypass"])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            if !alive {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(300));
-        }
-        let _ = Command::new("pkill")
-            .args(["-KILL", "-u", &c.target_uid.to_string(), "-f", "mebbypass"])
-            .output();
-        log("proxy süreçleri durduruldu");
-    }
+    // 1) Proxy'yi nazikçe durdur (yalnızca PID dosyasındaki kullanıcı süreci).
+    stop_user_proxy(c, &log);
     let _ = Command::new("systemctl").args(["stop", "mebbypass-proxy.service"]).output();
 
     // 2) Sistem proxy ayarları ve kabuk dosyaları.
@@ -377,26 +472,29 @@ fn rollback(c: &Conf, reason: &str) {
     }
     for fname in [".profile", ".bashrc"] {
         let p = PathBuf::from(&c.target_home).join(fname);
-        if let Ok(content) = fs::read_to_string(&p) {
-            if content.contains("# >>> mebbypass") {
-                let mut out: Vec<&str> = Vec::new();
-                let mut skipping = false;
-                for line in content.lines() {
-                    if line.contains("# >>> mebbypass") {
-                        skipping = true;
-                        continue;
-                    }
-                    if line.contains("# <<< mebbypass") {
-                        skipping = false;
-                        continue;
-                    }
-                    if !skipping {
-                        out.push(line);
-                    }
-                }
-                let _ = fs::write(&p, out.join("\n") + "\n");
-                log(&format!("{} içindeki mebbypass satırları silindi", p.display()));
+        let changed = safe_edit_owned(&p, c.target_uid, |content| {
+            if !content.contains("# >>> mebbypass") {
+                return None;
             }
+            let mut out: Vec<&str> = Vec::new();
+            let mut skipping = false;
+            for line in content.lines() {
+                if line.contains("# >>> mebbypass") {
+                    skipping = true;
+                    continue;
+                }
+                if line.contains("# <<< mebbypass") {
+                    skipping = false;
+                    continue;
+                }
+                if !skipping {
+                    out.push(line);
+                }
+            }
+            Some(out.join("\n") + "\n")
+        });
+        if changed {
+            log(&format!("{} içindeki mebbypass satırları silindi", p.display()));
         }
     }
 
@@ -407,90 +505,57 @@ fn rollback(c: &Conf, reason: &str) {
         ".config/autostart/mebbypass.desktop",
         ".config/systemd/user/mebbypass.service",
     ] {
-        let _ = fs::remove_file(PathBuf::from(&c.target_home).join(rel));
+        let p = PathBuf::from(&c.target_home).join(rel);
+        if fs::symlink_metadata(&p).map(|m| m.file_type().is_file()).unwrap_or(false) {
+            let _ = fs::remove_file(&p);
+        }
     }
 
-    // 4) Paketi tamamen kaldır.
-    let pkg_installed = Command::new("dpkg").args(["-s", "mebbypass"]).output().map(|o| o.status.success()).unwrap_or(false);
-    if pkg_installed {
-        let _ = Command::new("dpkg").args(["--purge", "mebbypass"]).output();
-        log("mebbypass paketi kaldırıldı");
-    }
-
-    // 4b) Yerel sertifika güven kayıtları.
+    // 4) Sertifika güven kayıtları ve tarayıcı politikaları (yalnızca bizimkiler).
     let ca_dst = "/usr/local/share/ca-certificates/mebbypass-ca.crt";
     if Path::new(ca_dst).exists() {
         let _ = fs::remove_file(ca_dst);
-    }
-    if Path::new("/usr/sbin/update-ca-certificates").exists() || Path::new("/usr/bin/update-ca-certificates").exists() {
-        let _ = Command::new("update-ca-certificates").output();
+        if Path::new("/usr/sbin/update-ca-certificates").exists() || Path::new("/usr/bin/update-ca-certificates").exists() {
+            let _ = Command::new("update-ca-certificates").output();
+        }
     }
     for p in ["/etc/firefox-esr/policies/policies.json", "/etc/firefox/policies/policies.json"] {
         if let Ok(t) = fs::read_to_string(p) {
-            if t.contains("mebbypass") {
+            if t.contains("mebbypass-ca.crt") {
                 let _ = fs::remove_file(p);
             }
         }
     }
     if let Ok(rd) = fs::read_dir("/home") {
         for e in rd.flatten() {
-            let db = e.path().join(".pki/nssdb");
-            if !db.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(e.path()) else { continue };
+            if !meta.file_type().is_dir() {
                 continue;
             }
-            let db_s = db.to_string_lossy().to_string();
-            let _ = Command::new("certutil")
-                .args(["-d", &format!("sql:{db_s}"), "-D", "-n", "mebbypass"])
-                .output();
-            let user = e.file_name().to_string_lossy().to_string();
-            let _ = Command::new("chown").args(["-R", &format!("{user}:{user}"), &db_s]).output();
+            use std::os::unix::fs::MetadataExt;
+            let uid = meta.uid();
+            if uid == 0 || passwd_name(uid).is_none() {
+                continue;
+            }
+            clean_nss_db(&e.path(), uid, &log);
         }
     }
-    // Sıfır sızıntı duvarı ve tarayıcı politikaları da kalmasın; aksi hâlde
-    // paket silindikten sonra makinede internet kesik kalır.
-    let _ = Command::new("systemctl").args(["disable", "--now", "mebbypass-firewall.service"]).output();
-    let _ = Command::new("nft").args(["delete", "table", "inet", "mebbypass"]).output();
-    let _ = fs::remove_file("/usr/lib/systemd/system/mebbypass-firewall.service");
-    let _ = fs::remove_file("/etc/mebbypass/firewall.nft");
-    let _ = fs::remove_dir_all("/usr/share/mebbypass");
     for p in [
         "/etc/opt/chrome/policies/managed/mebbypass.json",
         "/etc/chromium/policies/managed/mebbypass.json",
     ] {
         let _ = fs::remove_file(p);
     }
-    log("yerel sertifika güven kayıtları kaldırıldı");
+    // 5) Sıfır sızıntı duvarı kapatılır ki makinede internet geri gelsin.
+    let _ = Command::new("systemctl").args(["stop", "mebbypass-firewall.service"]).output();
+    let _ = Command::new("nft").args(["delete", "table", "inet", "mebbypass"]).output();
+    log("yerel sertifika güven kayıtları kaldırıldı, sıfır sızıntı duvarı durduruldu");
 
-    // 5) Kullanıcı durum klasörü, paketler ve kendi dosyalarımız.
+    // 6) Paket kurulu kalır; yalnızca kullanıcı durum klasörü ve işaret temizlenir.
     let _ = fs::remove_dir_all(PathBuf::from(&c.target_home).join(".mebbypass"));
-    for f in [
-        "/tmp/mebbypass_0.5.1-1_all.deb",
-        "/tmp/mebbypass_0.5.2-1_all.deb",
-        "/tmp/mebbypass_0.6.0-1_amd64.deb",
-        "/tmp/guard-test.conf",
-        "/tmp/mebbypass-deploy.tar.gz",
-        "/tmp/mebbypass-guard.b64",
-    ] {
-        let _ = fs::remove_file(f);
-    }
-    let _ = Command::new("systemctl")
-        .args(["disable", "--now", "mebbypass-guncelle.service"])
-        .output();
-    let _ = fs::remove_file("/usr/lib/systemd/system/mebbypass-guncelle.service");
-    let _ = fs::remove_dir_all("/var/lib/mebbypass-update");
-    let _ = fs::remove_file("/var/log/mebbypass-guncelle.log");
-    let _ = Command::new("systemctl").args(["disable", "mebbypass-guard.service"]).output();
-    let _ = fs::remove_file("/etc/systemd/system/mebbypass-guard.service");
-    let _ = fs::remove_dir_all("/usr/local/lib/mebbypass-guard");
-    let _ = fs::remove_file("/etc/mebbypass-guard.conf");
-    let _ = fs::remove_dir_all("/root/mebbypass-deploy");
-    let _ = Command::new("systemctl").args(["daemon-reload"]).output();
-
-    log("geri alma tamamlandı; eski hal geri geldi");
-    // log dosyasını ve durum klasörünü de sil.
-    let _ = fs::remove_dir_all(&c.state_dir);
-    let _ = fs::remove_file(&c.log);
-    let _ = fs::remove_file(format!("{}.tmp", c.log));
+    let _ = fs::create_dir_all(&c.state_dir);
+    let _ = fs::write(Path::new(&c.state_dir).join("rolled-back"), reason);
+    log("geri alma tamamlandı; proxy ve duvar devre dışı, paket kurulu kaldı");
     std::process::exit(0);
 }
 

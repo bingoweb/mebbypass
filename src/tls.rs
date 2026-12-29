@@ -1,10 +1,11 @@
 //! TLS yardımcıları: kök sertifikalar, ClientHello parçalama sarmalayıcısı,
 //! rustls bağlantıları ve ham HTTP sınamaları.
 
+use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -16,6 +17,17 @@ use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
+/// Tek paylaşılan kripto sağlayıcısı; her TLS bağlantısında yeniden üretilmez.
+#[allow(deprecated)]
+pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: LazyLock<Arc<rustls::crypto::CryptoProvider>> = LazyLock::new(|| {
+        ensure_provider();
+        Arc::new(rustls::crypto::ring::default_provider())
+    });
+    PROVIDER.clone()
+}
+
+#[allow(deprecated)]
 pub fn ensure_provider() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
@@ -38,6 +50,38 @@ pub fn root_store() -> Arc<RootCertStore> {
             Arc::new(store)
         })
         .clone()
+}
+
+/// Hedef IP yerel ağ, döngü geri besleme, bağlantı yerel ya da ayrılmış bir
+/// adres mi? SSRF ve bağlantı halkası saldırılarına karşı reddedilir.
+pub fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_v4(v4),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_v4(v4);
+            }
+            let s = v6.segments();
+            (s[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn is_forbidden_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64/10 CGNAT
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || o[0] >= 240
 }
 
 #[derive(Debug)]
@@ -89,35 +133,44 @@ impl ServerCertVerifier for NoVerify {
 }
 
 fn client_config(verify: bool, alpn: &[&str]) -> Arc<ClientConfig> {
-    ensure_provider();
+    static CACHE: LazyLock<Mutex<HashMap<(bool, String), Arc<ClientConfig>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let key = (verify, alpn.join(","));
+    if let Some(cfg) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return cfg.clone();
+    }
     let alpn_vec: Vec<Vec<u8>> = alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
+    let builder = ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .expect("TLS protokol sürümleri");
     let cfg = if verify {
-        let mut c = ClientConfig::builder()
-            .with_root_certificates(root_store())
-            .with_no_client_auth();
+        let mut c = builder.with_root_certificates(root_store()).with_no_client_auth();
         c.alpn_protocols = alpn_vec;
         c
     } else {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut c = ClientConfig::builder()
+        let mut c = builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
+            .with_custom_certificate_verifier(Arc::new(NoVerify(provider())))
             .with_no_client_auth();
         c.alpn_protocols = alpn_vec;
         c
     };
-    Arc::new(cfg)
+    let arc = Arc::new(cfg);
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(key, arc.clone());
+    arc
 }
 
 // ------------------------------------------------------- parçalayan sarmalayıcı
 
 /// Alt soketi saran AsyncRead/AsyncWrite: ilk `frag_bytes` baytı `chunk`
-/// baytlık küçük TCP parçaları olarak (aralara kısa bekleme koyarak) yazar.
-/// rustls'in ürettiği ClientHello'yu DPI'ya parçalı göstermek için kullanılır.
+/// baytlık küçük TCP parçaları olarak yazar. Yalnızca ilk TLS kaydı
+/// (ClientHello) parçalanır; sonraki uygulama verisi doğrudan akar.
 pub struct FragStream<S> {
     inner: S,
     chunk: usize,
     remaining: usize,
+    first_record: bool,
+    started: bool,
 }
 
 impl<S> FragStream<S> {
@@ -126,6 +179,19 @@ impl<S> FragStream<S> {
             inner,
             chunk,
             remaining: if chunk > 0 { frag_bytes } else { 0 },
+            first_record: false,
+            started: false,
+        }
+    }
+    /// İlk yazılan TLS kaydının uzunluğu kendisi belirlenene dek parçalar
+    /// (ClientHello), sonrasında doğrudan yazar.
+    pub fn new_first_record(inner: S, chunk: usize) -> Self {
+        Self {
+            inner,
+            chunk,
+            remaining: 0,
+            first_record: chunk > 0,
+            started: false,
         }
     }
     pub fn into_inner(self) -> S {
@@ -133,6 +199,19 @@ impl<S> FragStream<S> {
     }
     pub fn get_ref(&self) -> &S {
         &self.inner
+    }
+}
+
+impl<S: AsyncWrite + Unpin> FragStream<S> {
+    /// İlk TLS kaydı başladıysa parça kalanını kayıt uzunluğuna göre belirler.
+    fn arm_first_record(&mut self, buf: &[u8]) {
+        if self.first_record && !self.started {
+            self.started = true;
+            if buf.len() >= 5 && buf[2] == 3 {
+                let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+                self.remaining = (5 + rec_len).min(buf.len());
+            }
+        }
     }
 }
 
@@ -152,6 +231,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FragStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.first_record && !self.started && !buf.is_empty() {
+            self.arm_first_record(buf);
+        }
         if self.remaining > 0 && !buf.is_empty() {
             let n = self.chunk.min(self.remaining).min(buf.len());
             match Pin::new(&mut self.inner).poll_write(cx, &buf[..n]) {

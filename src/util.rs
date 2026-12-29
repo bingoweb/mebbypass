@@ -100,13 +100,22 @@ pub fn read_trim(path: &Path) -> Option<String> {
 }
 
 pub fn write_secret(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
-    fs::write(path, data)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+    f.write_all(data)?;
+    f.flush()?;
+    Ok(())
 }
 
 pub fn pid_alive(pid: i32) -> bool {
@@ -150,9 +159,13 @@ pub fn split_url(url: &str) -> Option<(String, u16, String, bool)> {
         "ws" | "http" => false,
         _ => return None,
     };
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, ""),
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = (&rest[..end], &rest[end..]);
+    // Sorgu parçası (`?k=...`) yol adına eklenmez.
+    let path = match tail.find(['?', '#']) {
+        Some(i) if tail.starts_with('/') => &tail[..i],
+        Some(_) => "",
+        None => tail,
     };
     let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
         let (h, rest2) = stripped.split_once(']')?;
@@ -188,8 +201,18 @@ impl<V: Clone> TtlMap<V> {
         g.get(key).filter(|(_, exp)| *exp > Instant::now()).map(|(v, _)| v.clone())
     }
     pub fn set(&self, key: &str, val: V, ttl: Duration) {
+        const CAP: usize = 4096;
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.insert(key.to_string(), (val, Instant::now() + ttl));
+        let now = Instant::now();
+        if g.len() >= CAP && !g.contains_key(key) {
+            g.retain(|_, (_, exp)| *exp > now);
+            if g.len() >= CAP {
+                if let Some(oldest) = g.iter().min_by_key(|(_, (_, exp))| *exp).map(|(k, _)| k.clone()) {
+                    g.remove(&oldest);
+                }
+            }
+        }
+        g.insert(key.to_string(), (val, now + ttl));
     }
     pub fn remove(&self, key: &str) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -297,7 +320,17 @@ pub fn mark_fd(fd: std::os::fd::RawFd) -> bool {
             std::mem::size_of::<u32>() as libc::socklen_t,
         )
     };
-    rc == 0
+    if rc != 0 {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            log(&format!(
+                "uyarı: SO_MARK ayarlanamadı (errno {}); tünel soketi işaretsiz",
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+            ));
+        }
+        return false;
+    }
+    true
 }
 
 /// `addr` (host:port) adresine işaretli bir TCP soketiyle bağlanır.

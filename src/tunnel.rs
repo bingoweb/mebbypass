@@ -1,8 +1,13 @@
-//! Şifreli çoklu akışlı tünel istemcisi (protokol v4, v3 uyumlu).
+//! Şifreli çoklu akışlı tünel istemcisi (protokol v6).
 //!
-//! WebSocket kanalı üzerinden ChaCha20 akış şifreli, dolgulu ve parçalı
-//! çerçevelerle çok sayıda TCP akışı (ve yeni HTTP-fetch akışları) taşır.
-//! Şifreli akış paketleri: [tür 1B][sid 2B][uzunluk 4B][yük]
+//! WebSocket kanalı üzerinden AES-256-GCM ile şifrelenmiş ve doğrulanmış,
+//! dolgulu çerçevelerle çok sayıda TCP akışı (ve HTTP-fetch akışları) taşır.
+//! El sıkışma: istemci 12 bayt `[b"MBP6"][8 bayt rastgele önek]` gönderir.
+//! Her yön ayrı anahtar (SHA-256 tabanlı, yön etiketli) ve kendi sayaçlı
+//! nonce'u (önek 8B + sayaç 4B) kullanır. Çerçeve:
+//!   [dolgu boyu 2B][rastgele dolgu][AES-GCM şifreli metin + 16B etiket]
+//! Dolgu başlığı AAD'dir. Şifreli akışın içi paket dizisidir:
+//!   [tür 1B][sid 2B][uzunluk 4B][yük]
 //!   1 OPEN, 2 DATA, 3 CLOSE, 4 FETCH (HTTP meta), 5 ENDREQ, 6 RESPHEAD
 
 use std::collections::HashMap;
@@ -10,9 +15,9 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use bytes::Bytes;
-use chacha20::cipher::{KeyIvInit, StreamCipher};
-use chacha20::ChaCha20;
 use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -30,6 +35,10 @@ pub const STREAM_CHUNK: usize = 32768;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_CHANNELS: usize = 4;
 pub const MAX_STREAMS_PER_CHANNEL: usize = 96;
+pub const MAX_PACKET: usize = 16 * 1024 * 1024;
+pub const PROTO_MAGIC: &[u8; 4] = b"MBP6";
+const HANDSHAKE_LEN: usize = 12;
+const MAX_RXBUF: usize = MAX_PACKET + 64 * 1024;
 const MAX_FETCH_BODY: usize = 16 * 1024 * 1024;
 
 pub const T_OPEN: u8 = 1;
@@ -69,11 +78,11 @@ pub struct Conf {
     pub relays: Vec<Endpoint>,
 }
 
-fn env_relays(token: &str) -> Vec<Endpoint> {
+fn env_relays() -> Vec<Endpoint> {
     let mut out = Vec::new();
     if let Ok(u) = std::env::var("MEBBYPASS_RELAY_URL") {
         if !u.trim().is_empty() {
-            if let Ok(ep) = parse_endpoint(&u, token) {
+            if let Ok(ep) = parse_endpoint(&u) {
                 out.push(ep);
             }
         }
@@ -81,17 +90,23 @@ fn env_relays(token: &str) -> Vec<Endpoint> {
     out
 }
 
-pub fn parse_conf() -> Result<Conf, String> {
+fn parse_conf_uncached() -> Result<Conf, String> {
     if let Ok(env_url) = std::env::var("MEBBYPASS_TUNNEL_URL") {
         if !env_url.trim().is_empty() {
-            let ep = parse_endpoint(&env_url, "")?;
-            return Ok(Conf { endpoints: vec![ep], token: String::new(), all: true, relays: env_relays("") });
+            let mut token = std::env::var("MEBBYPASS_TUNNEL_TOKEN").unwrap_or_default();
+            if token.is_empty() {
+                token = url_token(&env_url).unwrap_or_default();
+            }
+            if token.is_empty() {
+                return Err("tünel anahtarı boş (token gerekli)".into());
+            }
+            let ep = parse_endpoint(&env_url)?;
+            return Ok(Conf { endpoints: vec![ep], token: token.clone(), all: true, relays: env_relays() });
         }
     }
     let path = util::state_dir().join("tunnel.json");
     let text = std::fs::read_to_string(&path).map_err(|_| "tünel yapılandırılmamış".to_string())?;
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("tunnel.json: {e}"))?;
-    let token = v.get("token").and_then(|t| t.as_str()).unwrap_or("").to_string();
     let all = v.get("all").and_then(|a| a.as_bool()).unwrap_or(true);
     let mut urls: Vec<String> = Vec::new();
     if let Some(arr) = v.get("urls").and_then(|u| u.as_array()) {
@@ -108,39 +123,75 @@ pub fn parse_conf() -> Result<Conf, String> {
             urls.push(u.to_string());
         }
     }
-    if urls.is_empty() {
-        return Err("tünel adresi yok".into());
-    }
-    let mut endpoints = Vec::new();
-    for u in urls {
-        if let Ok(ep) = parse_endpoint(&u, &token) {
-            endpoints.push(ep);
-        }
-    }
-    if endpoints.is_empty() {
-        return Err("tünel adresi geçersiz".into());
-    }
-    let mut relays = env_relays(&token);
-    let mut add_relay = |s: &str| {
-        if !s.trim().is_empty() {
-            if let Ok(ep) = parse_endpoint(s, &token) {
-                if !relays.iter().any(|r| r.host == ep.host && r.port == ep.port && r.path == ep.path) {
-                    relays.push(ep);
-                }
-            }
-        }
-    };
+    let mut relay_urls: Vec<String> = Vec::new();
     if let Some(r) = v.get("relay").and_then(|r| r.as_str()) {
-        add_relay(r);
+        if !r.trim().is_empty() {
+            relay_urls.push(r.to_string());
+        }
     }
     if let Some(arr) = v.get("relays").and_then(|r| r.as_array()) {
         for r in arr {
             if let Some(s) = r.as_str() {
-                add_relay(s);
+                if !s.trim().is_empty() {
+                    relay_urls.push(s.to_string());
+                }
+            }
+        }
+    }
+    // Yalnız relay yapılandırması geçerlidir (Worker ucu olmadan).
+    if urls.is_empty() && relay_urls.is_empty() {
+        return Err("tünel adresi yok".into());
+    }
+    let mut token = v.get("token").and_then(|t| t.as_str()).unwrap_or("").to_string();
+    if token.is_empty() {
+        token = urls
+            .iter()
+            .chain(relay_urls.iter())
+            .find_map(|u| url_token(u))
+            .unwrap_or_default();
+    }
+    if token.is_empty() {
+        return Err("tünel anahtarı boş (token gerekli)".into());
+    }
+    let mut endpoints = Vec::new();
+    for u in &urls {
+        if let Ok(ep) = parse_endpoint(u) {
+            endpoints.push(ep);
+        }
+    }
+    let mut relays = env_relays();
+    for u in &relay_urls {
+        if let Ok(ep) = parse_endpoint(u) {
+            if !relays.iter().any(|r| r.host == ep.host && r.port == ep.port && r.path == ep.path) {
+                relays.push(ep);
             }
         }
     }
     Ok(Conf { endpoints, token, all, relays })
+}
+
+struct ConfCache {
+    key: Option<(Option<std::time::SystemTime>, u64)>,
+    conf: Result<Conf, String>,
+}
+
+static CONF_CACHE: LazyLock<std::sync::Mutex<ConfCache>> = LazyLock::new(|| {
+    std::sync::Mutex::new(ConfCache { key: None, conf: Err("tünel yapılandırılmamış".into()) })
+});
+
+/// tunnel.json değişmedikçe bellekten döner (mtime + boyut ile tazelenir).
+pub fn parse_conf() -> Result<Conf, String> {
+    if std::env::var("MEBBYPASS_TUNNEL_URL").map(|u| !u.trim().is_empty()).unwrap_or(false) {
+        return parse_conf_uncached();
+    }
+    let path = util::state_dir().join("tunnel.json");
+    let key = std::fs::metadata(&path).ok().map(|m| (m.modified().ok(), m.len()));
+    let mut g = CONF_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if g.key != key || g.key.is_none() {
+        g.conf = parse_conf_uncached();
+        g.key = key;
+    }
+    g.conf.clone()
 }
 
 static RELAY_DOWN_UNTIL: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
@@ -175,19 +226,30 @@ pub fn relay_available() -> bool {
     !relay_cooling() && parse_conf().map(|c| !c.relays.is_empty()).unwrap_or(false)
 }
 
-fn parse_endpoint(url: &str, top_token: &str) -> Result<Endpoint, String> {
-    let (host, port, path, secure) = split_url(url).ok_or("tünel adresi geçersiz")?;
-    let mut token = top_token.to_string();
-    if token.is_empty() {
-        if let Some(q) = path.split_once('?').map(|(_, q)| q) {
-            for kv in q.split('&') {
-                if let Some(k) = kv.strip_prefix("k=") {
-                    token = url_decode(k);
-                }
+/// URL yolundaki `?k=` sorgusundan anahtarı çıkarır.
+fn url_token(url: &str) -> Option<String> {
+    let (_, _, path, _) = split_url(url)?;
+    let (_, q) = path.split_once('?')?;
+    for kv in q.split('&') {
+        if let Some(k) = kv.strip_prefix("k=") {
+            let t = url_decode(k);
+            if !t.is_empty() {
+                return Some(t);
             }
         }
     }
-    // Token'ı yol sorgusundan çıkar (URL'de kalsın ama zararsız); PATH'i olduğu gibi kullan.
+    None
+}
+
+/// Uç adresini ayrıştırır; sorgu dizesi (varsa `?k=` anahtarı) yoldan
+/// çıkarılır, böylece anahtar istek yolunda açıkta gitmez.
+fn parse_endpoint(url: &str) -> Result<Endpoint, String> {
+    let (host, port, path, secure) = split_url(url).ok_or("tünel adresi geçersiz")?;
+    let path = path.split('?').next().unwrap_or("/").to_string();
+    let path = if path.is_empty() { "/".to_string() } else { path };
+    if host.is_empty() {
+        return Err("tünel adresi geçersiz".into());
+    }
     Ok(Endpoint { host, port, path, secure })
 }
 
@@ -217,33 +279,52 @@ pub fn all_enabled() -> bool {
     parse_conf().map(|c| c.all).unwrap_or(false)
 }
 
-// ------------------------------------------------------------ ChaCha20 (RFC 8439)
+// ------------------------------------------------- AES-256-GCM (RFC 5116)
 
-pub fn tunnel_key(token: &str) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"mebbypass-tunnel-v2:");
-    h.update(token.as_bytes());
-    h.finalize().into()
+/// Yön başına anahtar türetir: (istemci→sunucu, sunucu→istemci).
+pub fn tunnel_keys(token: &str) -> ([u8; 32], [u8; 32]) {
+    let derive = |label: &[u8]| -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"mebbypass-tunnel-v6:");
+        h.update(label);
+        h.update(b":");
+        h.update(token.as_bytes());
+        h.finalize().into()
+    };
+    (derive(b"c2s"), derive(b"s2c"))
 }
 
-pub fn direction_nonce(nonce: &[u8; 12], server_to_client: bool) -> [u8; 12] {
-    let mut n = *nonce;
-    if server_to_client {
-        n[11] ^= 0xFF;
+/// Sayaçlı AES-256-GCM akışı. Her çerçeve kendi nonce'unu (önek + sayaç)
+/// kullanır; aynı nonce bir daha kullanılmaz, sayaç tükenince hata verir.
+pub struct AeadStream {
+    cipher: Aes256Gcm,
+    prefix: [u8; 8],
+    counter: u32,
+}
+
+impl AeadStream {
+    pub fn new(key: &[u8; 32], prefix: [u8; 8]) -> Self {
+        Self { cipher: Aes256Gcm::new(key.into()), prefix, counter: 0 }
     }
-    n
-}
-
-pub struct ChaCha20Stream {
-    cipher: ChaCha20,
-}
-
-impl ChaCha20Stream {
-    pub fn new(key: &[u8; 32], nonce: &[u8; 12]) -> Self {
-        Self { cipher: ChaCha20::new(key.into(), nonce.into()) }
+    fn next_nonce(&mut self) -> Result<[u8; 12], String> {
+        let c = self.counter;
+        self.counter = self.counter.checked_add(1).ok_or("tünel çerçeve sayacı tükendi")?;
+        let mut n = [0u8; 12];
+        n[..8].copy_from_slice(&self.prefix);
+        n[8..].copy_from_slice(&c.to_be_bytes());
+        Ok(n)
     }
-    pub fn xor(&mut self, data: &mut [u8]) {
-        self.cipher.apply_keystream(data);
+    pub fn seal(&mut self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let nonce = self.next_nonce()?;
+        self.cipher
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad })
+            .map_err(|_| "tünel şifreleme hatası".to_string())
+    }
+    pub fn open(&mut self, aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+        let nonce = self.next_nonce()?;
+        self.cipher
+            .decrypt(Nonce::from_slice(&nonce), Payload { msg: ciphertext, aad })
+            .map_err(|_| "tünel kimlik doğrulaması başarısız".to_string())
     }
 }
 
@@ -332,21 +413,15 @@ impl HandleReceiver {
     /// (kısa bekleme sonrası uyumluluk için başarılı sayılır).
     pub async fn wait_open(&mut self, timeout: Duration) -> Result<(), String> {
         let fut = async {
-            loop {
-                match self.rx.recv().await {
-                    Some(StreamEvent::OpenOk) => return Ok(()),
-                    Some(StreamEvent::OpenFail(msg)) => {
-                        return Err(if msg.is_empty() {
-                            "hedef bağlantısı kurulamadı".to_string()
-                        } else {
-                            msg
-                        })
-                    }
-                    Some(StreamEvent::Closed) | None => {
-                        return Err("hedef bağlantısı kurulamadı".to_string())
-                    }
-                    Some(StreamEvent::Data(_)) | Some(StreamEvent::Head(_)) => return Ok(()),
-                }
+            match self.rx.recv().await {
+                Some(StreamEvent::OpenOk) => Ok(()),
+                Some(StreamEvent::OpenFail(msg)) => Err(if msg.is_empty() {
+                    "hedef bağlantısı kurulamadı".to_string()
+                } else {
+                    msg
+                }),
+                Some(StreamEvent::Closed) | None => Err("hedef bağlantısı kurulamadı".to_string()),
+                Some(StreamEvent::Data(_)) | Some(StreamEvent::Head(_)) => Ok(()),
             }
         };
         match tokio::time::timeout(timeout, fut).await {
@@ -405,7 +480,7 @@ impl Handle {
 // ------------------------------------------------------------------ kanal
 
 struct SendHalf {
-    enc: ChaCha20Stream,
+    enc: AeadStream,
     sink: futures_util::stream::SplitSink<WebSocketStream<BoxStream>, Message>,
 }
 
@@ -416,6 +491,7 @@ pub struct Channel {
     dead: AtomicBool,
     fetch_count: AtomicU32,
     fetch_retired: AtomicBool,
+    is_relay: bool,
 }
 
 impl Channel {
@@ -442,26 +518,26 @@ impl Channel {
         if self.dead.load(Ordering::Relaxed) {
             return Err("tünel kanalı kapalı".into());
         }
+        if payload.len() > MAX_PACKET {
+            return Err("tünel paketi çok büyük".into());
+        }
         let mut packet = Vec::with_capacity(7 + payload.len());
         packet.push(ptype);
         packet.extend_from_slice(&sid.to_be_bytes());
         packet.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         packet.extend_from_slice(payload);
 
-        let mut pad_len = 1 + (rand::random::<u8>() % 255) as usize;
-        if pad_len == 0 {
-            pad_len = 1;
-        }
-        let mut pad = vec![0u8; pad_len];
-        rand::thread_rng().fill_bytes(&mut pad);
-        let mut frame = Vec::with_capacity(2 + pad_len + packet.len());
-        frame.extend_from_slice(&(pad_len as u16).to_be_bytes());
-        frame.extend_from_slice(&pad);
-        frame.resize(2 + pad_len + packet.len(), 0);
-        frame[2 + pad_len..].copy_from_slice(&packet);
+        let pad_len = 1 + (rand::random::<u8>() % 255) as usize;
+        let mut header = Vec::with_capacity(2 + pad_len);
+        header.extend_from_slice(&(pad_len as u16).to_be_bytes());
+        header.resize(2 + pad_len, 0);
+        rand::thread_rng().fill_bytes(&mut header[2..]);
 
         let mut g = self.send.lock().await;
-        g.enc.xor(&mut frame[2 + pad_len..]);
+        let ct = g.enc.seal(&header, &packet)?;
+        let mut frame = Vec::with_capacity(header.len() + ct.len());
+        frame.extend_from_slice(&header);
+        frame.extend_from_slice(&ct);
         if g.sink.send(Message::Binary(Bytes::from(frame))).await.is_err() {
             self.dead.store(true, Ordering::Relaxed);
             return Err("tünel gönderim hatası".into());
@@ -471,9 +547,13 @@ impl Channel {
 
     fn register(&self) -> (u16, mpsc::UnboundedReceiver<StreamEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let sid = self.next_sid.fetch_add(1, Ordering::Relaxed);
-        let sid = if sid == 0 { self.next_sid.fetch_add(1, Ordering::Relaxed) } else { sid };
-        self.streams.lock().unwrap_or_else(|e| e.into_inner()).insert(sid, tx);
+        let mut g = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let start = self.next_sid.fetch_add(1, Ordering::Relaxed);
+        let mut sid = if start == 0 { 1 } else { start };
+        while g.contains_key(&sid) {
+            sid = if sid == u16::MAX { 1 } else { sid + 1 };
+        }
+        g.insert(sid, tx);
         (sid, rx)
     }
 
@@ -505,7 +585,7 @@ impl Channel {
     }
 }
 
-async fn ws_connect_ep(ep: &Endpoint, token: &str) -> Result<Arc<Channel>, String> {
+async fn ws_connect_ep(ep: &Endpoint, token: &str, relay: bool) -> Result<Arc<Channel>, String> {
     let host_for_url = if ep.host.contains(':') && !ep.host.starts_with('[') {
         format!("[{}]", ep.host)
     } else {
@@ -517,15 +597,14 @@ async fn ws_connect_ep(ep: &Endpoint, token: &str) -> Result<Arc<Channel>, Strin
         Ok(Err(e)) => return Err(format!("tünel TCP: {e}")),
         Err(_) => return Err("tünel TCP zaman aşımı".into()),
     };
+    // Küçük yazmaların birleşmemesi için Nagle kapatılır; yalnızca ilk TLS
+    // kaydı (ClientHello) parçalanır, sonraki veriler doğrudan akar.
+    let _ = tcp.set_nodelay(true);
     let stream: BoxStream = if ep.secure {
-        // Dış TLS ClientHello'su parçalı gitsin diye Nagle açık bırakılır;
-        // el sıkışma bitince hız için TCP_NODELAY açılır.
-        let fs = FragStream::new(tcp, 8, 4096);
+        let fs = FragStream::new_first_record(tcp, 8);
         let tls_s = tls::tls_on_stream(fs, &ep.host, true, &["http/1.1"], CONNECT_TIMEOUT).await?;
-        let _ = tls_s.get_ref().0.get_ref().set_nodelay(true);
         Box::new(tls_s)
     } else {
-        let _ = tcp.set_nodelay(true);
         Box::new(tcp)
     };
     let url = format!("ws://{}:{}{}", host_for_url, ep.port, ep.path);
@@ -535,14 +614,20 @@ async fn ws_connect_ep(ep: &Endpoint, token: &str) -> Result<Arc<Channel>, Strin
         Err(_) => return Err("tünel el sıkışması zaman aşımı".into()),
     };
     let (mut sink, mut read) = ws.split();
-    let mut nonce = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut nonce);
-    sink.send(Message::Binary(Bytes::copy_from_slice(&nonce)))
+    if token.is_empty() {
+        return Err("tünel anahtarı boş".into());
+    }
+    let mut prefix = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut prefix);
+    let mut handshake = [0u8; HANDSHAKE_LEN];
+    handshake[..4].copy_from_slice(PROTO_MAGIC);
+    handshake[4..].copy_from_slice(&prefix);
+    sink.send(Message::Binary(Bytes::copy_from_slice(&handshake)))
         .await
-        .map_err(|e| format!("tünel nonce: {e}"))?;
-    let key = tunnel_key(token);
-    let enc = ChaCha20Stream::new(&key, &direction_nonce(&nonce, false));
-    let dec = ChaCha20Stream::new(&key, &direction_nonce(&nonce, true));
+        .map_err(|e| format!("tünel el sıkışma: {e}"))?;
+    let (k_c2s, k_s2c) = tunnel_keys(token);
+    let enc = AeadStream::new(&k_c2s, prefix);
+    let dec = AeadStream::new(&k_s2c, prefix);
 
     let channel = Arc::new(Channel {
         send: tokio::sync::Mutex::new(SendHalf { enc, sink }),
@@ -551,6 +636,7 @@ async fn ws_connect_ep(ep: &Endpoint, token: &str) -> Result<Arc<Channel>, Strin
         dead: AtomicBool::new(false),
         fetch_count: AtomicU32::new(0),
         fetch_retired: AtomicBool::new(false),
+        is_relay: relay,
     });
 
     // Okuyucu görevi
@@ -558,7 +644,7 @@ async fn ws_connect_ep(ep: &Endpoint, token: &str) -> Result<Arc<Channel>, Strin
     tokio::spawn(async move {
         let mut dec = dec;
         let mut rxbuf: Vec<u8> = Vec::new();
-        loop {
+        'outer: loop {
             let msg = match read.next().await {
                 Some(Ok(m)) => m,
                 _ => break,
@@ -569,16 +655,23 @@ async fn ws_connect_ep(ep: &Endpoint, token: &str) -> Result<Arc<Channel>, Strin
                 _ => continue,
             };
             if data.len() < 2 {
-                continue;
+                break;
             }
             let pad_len = u16::from_be_bytes([data[0], data[1]]) as usize;
             if 2 + pad_len > data.len() {
                 break;
             }
-            let mut ct = data[2 + pad_len..].to_vec();
-            if !ct.is_empty() {
-                dec.xor(&mut ct);
-                rxbuf.extend_from_slice(&ct);
+            let aad = &data[..2 + pad_len];
+            let ct = &data[2 + pad_len..];
+            match dec.open(aad, ct) {
+                Ok(plain) => rxbuf.extend_from_slice(&plain),
+                Err(e) => {
+                    util::log(&format!("tünel çerçeve reddedildi: {e}"));
+                    break;
+                }
+            }
+            if rxbuf.len() > MAX_RXBUF {
+                break;
             }
             loop {
                 if rxbuf.len() < 7 {
@@ -587,6 +680,9 @@ async fn ws_connect_ep(ep: &Endpoint, token: &str) -> Result<Arc<Channel>, Strin
                 let ptype = rxbuf[0];
                 let sid = u16::from_be_bytes([rxbuf[1], rxbuf[2]]);
                 let len = u32::from_be_bytes([rxbuf[3], rxbuf[4], rxbuf[5], rxbuf[6]]) as usize;
+                if len > MAX_PACKET {
+                    break 'outer;
+                }
                 if rxbuf.len() < 7 + len {
                     break;
                 }
@@ -640,7 +736,7 @@ async fn new_channel(use_relay: bool) -> Result<Arc<Channel>, String> {
     };
     let mut last = String::from("tünel açılamadı");
     for ep in &endpoints {
-        match ws_connect_ep(ep, &conf.token).await {
+        match ws_connect_ep(ep, &conf.token, use_relay).await {
             Ok(ch) => return Ok(ch),
             Err(e) => {
                 util::log(&format!("tünel uç hatası ({}): {e}", ep.host));
@@ -687,14 +783,17 @@ async fn pick_channel_slot(use_relay: bool) -> Result<(Arc<Channel>, u16, mpsc::
     let pool_mutex = pool_for(use_relay);
     let mut pool = pool_mutex.lock().await;
     let to_close = prune_pool(&mut pool);
-    if let Some(c) = pool.iter().find(|c| {
-        !c.fetch_retired.load(Ordering::Relaxed)
-            && c.fetch_count.load(Ordering::Relaxed) < SUBREQ_LIMIT_PER_CHANNEL
-            && c.count() < MAX_STREAMS_PER_CHANNEL
-    }) {
-        let n = c.fetch_count.fetch_add(1, Ordering::SeqCst) + 1;
-        if n >= SUBREQ_LIMIT_PER_CHANNEL {
-            c.fetch_retired.store(true, Ordering::SeqCst);
+    let eligible = |c: &Arc<Channel>| -> bool {
+        let quota_ok = c.is_relay || c.fetch_count.load(Ordering::Relaxed) < SUBREQ_LIMIT_PER_CHANNEL;
+        let active = c.is_relay || !c.fetch_retired.load(Ordering::Relaxed);
+        active && quota_ok && c.count() < MAX_STREAMS_PER_CHANNEL
+    };
+    if let Some(c) = pool.iter().find(|c| eligible(c)) {
+        if !c.is_relay {
+            let n = c.fetch_count.fetch_add(1, Ordering::SeqCst) + 1;
+            if n >= SUBREQ_LIMIT_PER_CHANNEL {
+                c.fetch_retired.store(true, Ordering::SeqCst);
+            }
         }
         // Akışı kilit altında kaydet: emekli kanalın boş görünüp erken
         // kapatılması yarışını önler.
@@ -706,11 +805,26 @@ async fn pick_channel_slot(use_relay: bool) -> Result<(Arc<Channel>, u16, mpsc::
         }
         return Ok((out, sid, rx));
     }
+    if pool.len() >= MAX_CHANNELS {
+        // Kanal sınırı doldu: kotası dolmuş kanallara yeni akış yazmak yerine
+        // en az yüklü kanalı kullan (akışlar koparılmaz, yeni oturum açılmaz).
+        if let Some(c) = pool.iter().min_by_key(|c| c.count()) {
+            let (sid, rx) = c.register();
+            let out = c.clone();
+            drop(pool);
+            for old in to_close {
+                old.shutdown();
+            }
+            return Ok((out, sid, rx));
+        }
+    }
     drop(pool);
     let ch = new_channel(use_relay).await?;
-    ch.fetch_count.store(1, Ordering::SeqCst);
-    if SUBREQ_LIMIT_PER_CHANNEL <= 1 {
-        ch.fetch_retired.store(true, Ordering::SeqCst);
+    if !ch.is_relay {
+        ch.fetch_count.store(1, Ordering::SeqCst);
+        if SUBREQ_LIMIT_PER_CHANNEL <= 1 {
+            ch.fetch_retired.store(true, Ordering::SeqCst);
+        }
     }
     let (sid, rx) = ch.register();
     let mut pool = pool_mutex.lock().await;

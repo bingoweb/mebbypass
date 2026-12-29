@@ -153,7 +153,7 @@ fn tar_gz(dirs: &[&str], entries: &[Entry], mtime: u64) -> Vec<u8> {
 fn ar_member(name: &str, data: &[u8], mtime: u64) -> Vec<u8> {
     let header = format!(
         "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
-        format!("{name}/"),
+        name,
         mtime,
         0,
         0,
@@ -270,6 +270,7 @@ struct TarEntry {
     kind: &'static str,
     data: Vec<u8>,
     link: Option<String>,
+    mode: u32,
 }
 
 /// gzip + tar akışını bağımsız okuyucuyla baştan sona okur: her üyenin içeriği
@@ -306,7 +307,8 @@ fn read_tar_gz(bytes: &[u8]) -> Result<Vec<TarEntry>, String> {
                 return Err(format!("tar üye boyu tutmuyor ({path}: {declared} != {})", data.len()));
             }
         }
-        out.push(TarEntry { path, kind, data, link });
+        let mode = entry.header().mode().unwrap_or(0);
+        out.push(TarEntry { path, kind, data, link, mode });
     }
     let mut inner = archive.into_inner();
     let mut rest = Vec::new();
@@ -359,6 +361,9 @@ fn verify_deb(deb: &[u8], expected_version: &str, expected_bin_sha256: &str) -> 
     let data = read_tar_gz(members[2].data)?;
     let bin = tar_entry(&data, "usr/bin/mebbypass", "file")
         .ok_or("pakette usr/bin/mebbypass program dosyası yok")?;
+    if bin.mode & 0o777 != 0o755 {
+        return Err(format!("usr/bin/mebbypass izni 0755 değil: {:o}", bin.mode & 0o777));
+    }
     check_elf_amd64(&bin.data)?;
     let got = sha256_hex(&bin.data);
     if got != expected_bin_sha256 {
@@ -366,10 +371,27 @@ fn verify_deb(deb: &[u8], expected_version: &str, expected_bin_sha256: &str) -> 
             "paket içindeki programın özeti derleme çıktısıyla uyuşmuyor: {got} != {expected_bin_sha256}"
         ));
     }
-    for link in ["usr/bin/mebbypass-gui", "usr/bin/mebbypass-dur"] {
-        match tar_entry(&data, link, "symlink") {
-            Some(e) if e.link.as_deref() == Some("mebbypass") => {}
-            _ => return Err(format!("sembolik bağlantı eksik ya da yanlış: {link}")),
+    for extra in ["usr/bin/mebbypass-gui", "usr/bin/mebbypass-guncelle"] {
+        let e = tar_entry(&data, extra, "file")
+            .ok_or(format!("pakette {extra} program dosyası yok"))?;
+        if e.mode & 0o777 != 0o755 {
+            return Err(format!("{extra} izni 0755 değil: {:o}", e.mode & 0o777));
+        }
+        check_elf_amd64(&e.data)?;
+    }
+    match tar_entry(&data, "usr/bin/mebbypass-dur", "symlink") {
+        Some(e) if e.link.as_deref() == Some("mebbypass") => {}
+        _ => return Err("sembolik bağlantı eksik ya da yanlış: usr/bin/mebbypass-dur".into()),
+    }
+    for (path, want) in [
+        ("usr/lib/systemd/system/mebbypass-guncelle.service", 0o644u32),
+        ("usr/lib/systemd/system/mebbypass-firewall.service", 0o644),
+        ("etc/firefox-esr/policies/policies.json", 0o644),
+        ("usr/share/mebbypass/firewall.nft.tpl", 0o644),
+    ] {
+        let e = tar_entry(&data, path, "file").ok_or(format!("pakette {path} yok"))?;
+        if e.mode & 0o777 != want {
+            return Err(format!("{path} izni {want:o} değil: {:o}", e.mode & 0o777));
         }
     }
     let doc = tar_entry(&data, "usr/share/doc/mebbypass/copyright", "file")
@@ -452,6 +474,13 @@ fn main() {
     let bin_data = fs::read(&bin).unwrap_or_else(|e| panic!("ikili okunamadı {}: {e}", bin.display()));
     check_elf_amd64(&bin_data).unwrap_or_else(|e| panic!("derleme çıktısı uygun değil {}: {e}", bin.display()));
     let bin_sha = sha256_hex(&bin_data);
+    let bin_dir = bin.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    let gui_data = fs::read(bin_dir.join("mebbypass-gui"))
+        .unwrap_or_else(|e| panic!("mebbypass-gui ikilisi okunamadı: {e}"));
+    check_elf_amd64(&gui_data).unwrap_or_else(|e| panic!("mebbypass-gui uygun değil: {e}"));
+    let upd_data = fs::read(bin_dir.join("mebbypass-guncelle"))
+        .unwrap_or_else(|e| panic!("mebbypass-guncelle ikilisi okunamadı: {e}"));
+    check_elf_amd64(&upd_data).unwrap_or_else(|e| panic!("mebbypass-guncelle uygun değil: {e}"));
 
     let repo = Path::new(REPO);
     let pack = repo.join("packaging");
@@ -470,7 +499,8 @@ fn main() {
 
     let mut files = Vec::new();
     files.push(Entry::File("usr/bin/mebbypass", bin_data, 0o755));
-    files.push(Entry::Symlink("usr/bin/mebbypass-gui", "mebbypass"));
+    files.push(Entry::File("usr/bin/mebbypass-gui", gui_data, 0o755));
+    files.push(Entry::File("usr/bin/mebbypass-guncelle", upd_data, 0o755));
     files.push(Entry::Symlink("usr/bin/mebbypass-dur", "mebbypass"));
     files.push(Entry::File(
         "usr/lib/systemd/system/mebbypass-guncelle.service",
@@ -595,7 +625,8 @@ mod tests {
     fn fixture_files(with_doc: bool, bin: &[u8]) -> Vec<Entry> {
         let mut files = vec![
             Entry::File("usr/bin/mebbypass", bin.to_vec(), 0o755),
-            Entry::Symlink("usr/bin/mebbypass-gui", "mebbypass"),
+            Entry::File("usr/bin/mebbypass-gui", bin.to_vec(), 0o755),
+            Entry::File("usr/bin/mebbypass-guncelle", bin.to_vec(), 0o755),
             Entry::Symlink("usr/bin/mebbypass-dur", "mebbypass"),
             Entry::File(
                 "usr/share/doc/mebbypass/README.md",
@@ -603,6 +634,10 @@ mod tests {
                 0o644,
             ),
             Entry::File("usr/share/doc/mebbypass/LICENSE", read_lf(&repo().join("LICENSE")), 0o644),
+            Entry::File("usr/lib/systemd/system/mebbypass-guncelle.service", b"[Unit]\n".to_vec(), 0o644),
+            Entry::File("usr/lib/systemd/system/mebbypass-firewall.service", b"[Unit]\n".to_vec(), 0o644),
+            Entry::File("etc/firefox-esr/policies/policies.json", b"{}\n".to_vec(), 0o644),
+            Entry::File("usr/share/mebbypass/firewall.nft.tpl", read_lf(&repo().join("packaging/firewall.nft.tpl")), 0o644),
         ];
         if with_doc {
             files.push(Entry::File(

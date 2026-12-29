@@ -8,10 +8,30 @@ if [ "$1" = "configure" ]; then
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
         gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
     fi
-    # Otomatik güncelleyiciyi etkinleştir. Güncellemeyi bu servisin kendisi
-    # başlattıysa zaten etkindir; yeniden başlatmayı updater kendisi yapar
-    # (dpkg'yi öldürmemek için burada restart yapılmaz).
-    # Yeni güncelleyici servisi başlarken proxy kapalı kaldıysa açabilsin.
+
+    # Guncelleme ag yardimcisi: ayri, yetkisiz sistem kullanicisi.
+    if ! id mebbypass-update >/dev/null 2>&1; then
+        useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin mebbypass-update >/dev/null 2>&1 || true
+    fi
+
+    # Yerel sertifika otoritesi: her gercek kullanici icin CA uretilir ve
+    # sistem + Firefox + NSS guvenine eklenir (proxy baslamadan once hazir olur).
+    if [ -x /usr/bin/mebbypass ]; then
+        for h in /home/*; do
+            [ -d "$h" ] || continue
+            [ -L "$h" ] && continue
+            u=$(basename "$h")
+            uid=$(id -u "$u" 2>/dev/null || true)
+            [ -n "$uid" ] && [ "$uid" -ge 1000 ] 2>/dev/null || continue
+            if [ ! -f "$h/.mebbypass/ca/ca.crt" ]; then
+                runuser -u "$u" -- env HOME="$h" USER="$u" /usr/bin/mebbypass --ca-hazirla >/dev/null 2>&1 || true
+            fi
+        done
+        /usr/bin/mebbypass --trust-kur >/dev/null 2>&1 || true
+    fi
+
+    # Otomatik guncelleyiciyi etkinlestir. Guncellemeyi bu servisin kendisi
+    # baslattiysa zaten etkindir; yeniden baslatmayi updater kendisi yapar.
     mkdir -p /var/lib/mebbypass-update 2>/dev/null || true
     date +%s > /var/lib/mebbypass-update/just-updated 2>/dev/null || true
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
@@ -19,19 +39,28 @@ if [ "$1" = "configure" ]; then
         systemctl enable mebbypass-guncelle.service >/dev/null 2>&1 || true
         systemctl start --no-block mebbypass-guncelle.service >/dev/null 2>&1 || true
     fi
-    # Sifir sizinti duvari: proxy/guard soketlerine SO_MARK yetkisi ver ve
-    # nft kurallarini tahtapilot servisinin kullanici kimligiyle uretip ac.
+
+    # Sifir sizinti duvari: SO_MARK yetkisi yalniz proxy ikilisine verilir
+    # (arayuz ve guncelleyici yetki tasimaz).
     if command -v setcap >/dev/null 2>&1; then
         setcap cap_net_admin+ep /usr/bin/mebbypass >/dev/null 2>&1 || true
     fi
     if [ -f /usr/share/mebbypass/firewall.nft.tpl ]; then
         mkdir -p /etc/mebbypass 2>/dev/null || true
+        sed_cmd=""
         if id tahtapilot >/dev/null 2>&1; then
             uc=$(id -u tahtapilot)
-            sed "s/@TP_UID@/$uc/" /usr/share/mebbypass/firewall.nft.tpl > /etc/mebbypass/firewall.nft 2>/dev/null || true
+            sed "s/@TP_UID@/$uc/" /usr/share/mebbypass/firewall.nft.tpl > /etc/mebbypass/firewall.nft.tmp 2>/dev/null || true
         else
-            grep -v '@TP_UID@' /usr/share/mebbypass/firewall.nft.tpl > /etc/mebbypass/firewall.nft 2>/dev/null || true
+            grep -v '@TP_UID@' /usr/share/mebbypass/firewall.nft.tpl > /etc/mebbypass/firewall.nft.tmp 2>/dev/null || true
         fi
+        if id mebbypass-update >/dev/null 2>&1; then
+            ug=$(id -u mebbypass-update)
+            sed "s/@UPD_UID@/$ug/" /etc/mebbypass/firewall.nft.tmp > /etc/mebbypass/firewall.nft 2>/dev/null || true
+        else
+            grep -v '@UPD_UID@' /etc/mebbypass/firewall.nft.tmp > /etc/mebbypass/firewall.nft 2>/dev/null || true
+        fi
+        rm -f /etc/mebbypass/firewall.nft.tmp
         chmod 0644 /etc/mebbypass/firewall.nft 2>/dev/null || true
     fi
     if [ -d /run/systemd/system ]; then
@@ -51,4 +80,4 @@ echo "mebbypass kuruldu."
 echo "  Grafik arayüz  : Uygulamalar menüsünde 'mebbypass' veya 'mebbypass-gui'"
 echo "  Komut satırı   : mebbypass --sistem"
 echo "  Otomatik teşhis: mebbypass --tani   (rapor masaüstüne)"
-echo "  Otomatik güncelleme: etkin (GitHub sürümleri, anında kurulur)"
+echo "  Otomatik güncelleme: etkin (GitHub sürümleri, imza doğrulamalı)"

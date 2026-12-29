@@ -9,6 +9,9 @@ Tam lisans metinleri ilgili paketin kayıt sayfasında bulunur. Bu liste
 | Paket | Sürüm | Lisans |
 |---|---|---|
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 |
+| aead | 0.5.2 | MIT OR Apache-2.0 |
+| aes | 0.8.4 | MIT OR Apache-2.0 |
+| aes-gcm | 0.10.3 | Apache-2.0 OR MIT |
 | android_system_properties | 0.1.7 | MIT OR Apache-2.0 |
 | ansi_term | 0.12.1 | MIT |
 | anstream | 1.0.1 | MIT OR Apache-2.0 |
@@ -25,6 +28,7 @@ Tam lisans metinleri ilgili paketin kayıt sayfasında bulunur. Bu liste
 | autocfg | 1.5.2 | Apache-2.0 OR MIT |
 | base64 | 0.22.1 | MIT OR Apache-2.0 |
 | base64 | 0.23.1 | MIT OR Apache-2.0 |
+| base64ct | 1.8.3 | Apache-2.0 OR MIT |
 | bit-vec | 0.9.1 | Apache-2.0 OR MIT |
 | bitflags | 1.3.2 | MIT/Apache-2.0 |
 | bitflags | 2.13.2 | MIT OR Apache-2.0 |
@@ -39,7 +43,7 @@ Tam lisans metinleri ilgili paketin kayıt sayfasında bulunur. Bu liste
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 |
 | chacha20 | 0.10.2 | MIT OR Apache-2.0 |
 | chrono | 0.4.46 | MIT OR Apache-2.0 |
-| cipher | 0.5.3 | MIT OR Apache-2.0 |
+| cipher | 0.4.4 | MIT OR Apache-2.0 |
 | clap | 2.34.0 | MIT |
 | clap | 4.6.10 | MIT OR Apache-2.0 |
 | clap_builder | 4.6.10 | MIT OR Apache-2.0 |
@@ -47,6 +51,7 @@ Tam lisans metinleri ilgili paketin kayıt sayfasında bulunur. Bu liste
 | clap_lex | 1.1.2 | MIT OR Apache-2.0 |
 | colorchoice | 1.0.6 | MIT OR Apache-2.0 |
 | const-oid | 0.10.3 | Apache-2.0 OR MIT |
+| const-oid | 0.9.6 | Apache-2.0 OR MIT |
 | core-foundation | 0.10.1 | MIT OR Apache-2.0 |
 | core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 |
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 |
@@ -54,17 +59,24 @@ Tam lisans metinleri ilgili paketin kayıt sayfasında bulunur. Bu liste
 | crc32fast | 1.5.6 | MIT OR Apache-2.0 |
 | crypto-common | 0.1.7 | MIT OR Apache-2.0 |
 | crypto-common | 0.2.2 | MIT OR Apache-2.0 |
+| ctr | 0.9.2 | MIT OR Apache-2.0 |
+| curve25519-dalek | 4.1.4 | BSD-3-Clause |
+| curve25519-dalek-derive | 0.1.1 | MIT/Apache-2.0 |
 | data-encoding | 2.11.1 | MIT |
 | dbus | 0.9.12 | Apache-2.0/MIT |
 | dbus-codegen | 0.9.1 | Apache-2.0/MIT |
 | dbus-tree | 0.9.2 | Apache-2.0/MIT |
+| der | 0.7.10 | Apache-2.0 OR MIT |
 | der-parser | 10.0.0 | MIT OR Apache-2.0 |
 | deranged | 0.5.9 | MIT OR Apache-2.0 |
 | digest | 0.10.7 | MIT OR Apache-2.0 |
 | digest | 0.11.3 | MIT OR Apache-2.0 |
 | displaydoc | 0.2.7 | MIT OR Apache-2.0 |
+| ed25519 | 2.2.3 | Apache-2.0 OR MIT |
+| ed25519-dalek | 2.2.0 | BSD-3-Clause |
 | equivalent | 1.0.3 | Apache-2.0 OR MIT |
 | errno | 0.3.15 | MIT OR Apache-2.0 |
+| fiat-crypto | 0.2.9 | MIT OR Apache-2.0 OR BSD-1-Clause |
 | field-offset | 0.3.7 | MIT OR Apache-2.0 |
 | filetime | 0.2.30 | MIT/Apache-2.0 |
 | find-msvc-tools | 0.1.18 | MIT OR Apache-2.0 |
@@ -84,6 +96,7 @@ Tam lisans metinleri ilgili paketin kayıt sayfasında bulunur. Bu liste
 | generic-array | 0.14.7 | MIT |
 | getrandom | 0.2.17 | MIT OR Apache-2.0 |
 | getrandom | 0.4.4 | MIT OR Apache-2.0 |
+| ghash | 0.5.1 | Apache-2.0 OR MIT |
 | gio | 0.18.4 | MIT |
 | gio-sys | 0.18.1 | MIT |
 | glib | 0.18.5 | MIT |
@@ -103,7 +116,7 @@ Tam lisans metinleri ilgili paketin kayıt sayfasında bulunur. Bu liste
 | iana-time-zone | 0.1.65 | MIT OR Apache-2.0 |
 | iana-time-zone-haiku | 0.1.2 | MIT OR Apache-2.0 |
 | indexmap | 2.15.0 | Apache-2.0 OR MIT |
-| inout | 0.2.6 | MIT OR Apache-2.0 |
+| inout | 0.1.4 | MIT OR Apache-2.0 |
 | is_terminal_polyfill | 1.70.2 | MIT OR Apache-2.0 |
 | itoa | 1.0.19 | MIT OR Apache-2.0 |
 | js-sys | 0.3.107 | MIT OR Apache-2.0 |
@@ -126,12 +139,15 @@ Tam lisans metinleri ilgili paketin kayıt sayfasında bulunur. Bu liste
 | oid-registry | 0.8.1 | MIT OR Apache-2.0 |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 |
 | once_cell_polyfill | 1.70.2 | MIT OR Apache-2.0 |
+| opaque-debug | 0.3.1 | MIT OR Apache-2.0 |
 | openssl-probe | 0.2.2 | MIT OR Apache-2.0 |
 | pango | 0.18.3 | MIT |
 | pango-sys | 0.18.0 | MIT |
 | pem | 4.0.1 | MIT |
 | pin-project-lite | 0.2.19 | Apache-2.0 OR MIT |
+| pkcs8 | 0.10.2 | Apache-2.0 OR MIT |
 | pkg-config | 0.3.34 | MIT OR Apache-2.0 |
+| polyval | 0.6.2 | Apache-2.0 OR MIT |
 | powerfmt | 0.2.1 | MIT OR Apache-2.0 |
 | ppv-lite86 | 0.2.21 | MIT OR Apache-2.0 |
 | proc-macro-crate | 1.3.1 | MIT OR Apache-2.0 |
@@ -148,6 +164,7 @@ Tam lisans metinleri ilgili paketin kayıt sayfasında bulunur. Bu liste
 | rand_core | 0.6.4 | MIT OR Apache-2.0 |
 | rcgen | 0.14.12 | MIT OR Apache-2.0 |
 | ring | 0.17.14 | Apache-2.0 AND ISC |
+| rustc_version | 0.4.1 | MIT OR Apache-2.0 |
 | rusticata-macros | 4.1.0 | MIT/Apache-2.0 |
 | rustix | 1.1.7 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | rustls | 0.23.49 | Apache-2.0 OR ISC OR MIT |
@@ -159,20 +176,22 @@ Tam lisans metinleri ilgili paketin kayıt sayfasında bulunur. Bu liste
 | schannel | 0.1.31 | MIT |
 | security-framework | 3.7.0 | MIT OR Apache-2.0 |
 | security-framework-sys | 2.17.0 | MIT OR Apache-2.0 |
+| semver | 1.0.28 | MIT OR Apache-2.0 |
 | serde | 1.0.230 | MIT OR Apache-2.0 |
 | serde_core | 1.0.230 | MIT OR Apache-2.0 |
 | serde_derive | 1.0.230 | MIT OR Apache-2.0 |
 | serde_json | 1.0.157 | MIT OR Apache-2.0 |
 | serde_spanned | 0.6.9 | MIT OR Apache-2.0 |
-| sha1 | 0.10.7 | MIT OR Apache-2.0 |
 | sha1 | 0.11.0 | MIT OR Apache-2.0 |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 |
 | shlex | 2.0.1 | MIT OR Apache-2.0 |
 | signal-hook-registry | 1.4.9 | MIT OR Apache-2.0 |
+| signature | 2.2.0 | Apache-2.0 OR MIT |
 | simd-adler32 | 0.3.10 | MIT |
 | slab | 0.4.12 | MIT |
 | smallvec | 1.16.7 | MIT OR Apache-2.0 |
 | socket2 | 0.6.7 | MIT OR Apache-2.0 |
+| spki | 0.7.3 | Apache-2.0 OR MIT |
 | strsim | 0.11.1 | MIT |
 | strsim | 0.8.0 | MIT |
 | subtle | 2.6.1 | BSD-3-Clause |
@@ -203,6 +222,7 @@ Tam lisans metinleri ilgili paketin kayıt sayfasında bulunur. Bu liste
 | typenum | 1.20.1 | MIT OR Apache-2.0 |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | unicode-width | 0.1.14 | MIT OR Apache-2.0 |
+| universal-hash | 0.5.1 | MIT OR Apache-2.0 |
 | untrusted | 0.9.0 | ISC |
 | utf8parse | 0.2.2 | Apache-2.0 OR MIT |
 | vec_map | 0.8.2 | MIT/Apache-2.0 |

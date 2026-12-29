@@ -2,15 +2,16 @@
 
 # 🛰️ mebbypass
 
-[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.11.6-blue)](#)
+[![sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-0.11.7-blue)](#)
 [![rust](https://img.shields.io/badge/Rust-1.88%2B-informational?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![platform](https://img.shields.io/badge/platform-Pardus%20ETAP%2023%20%7C%20Debian%2012-green)](#)
 [![arayüz](https://img.shields.io/badge/aray%C3%BCz-GTK3-purple)](#)
 [![lisans](https://img.shields.io/badge/lisans-MIT-yellow)](LICENSE)
 
 **MEB/f@tih okul ağı filtrelerini sunucusuz aşan, yerel HTTP proxy.**
-Akıllı tahtada (Pardus ETAP 23) doğrudan çalışır; Rust ile yazılmış tek bir
-yerel ikilidir. Python ya da ayrı bir çalışma zamanı gerekmez.
+Akıllı tahtada (Pardus ETAP 23) doğrudan çalışır; Rust ile yazılmıştır.
+Proxy, arayüz ve güncelleyici ayrı ikililerdir: yalnız proxy ağ yetkisi
+(`cap_net_admin`) taşır. Python ya da ayrı bir çalışma zamanı gerekmez.
 
 </div>
 
@@ -37,7 +38,7 @@ yerel ikilidir. Python ya da ayrı bir çalışma zamanı gerekmez.
 | 🎭 | **SNI kamufle** | Bağlantı gerçek IP'ye kurulur; TLS ClientHello'daki SNI, MEB'de izinli bir domain olarak gönderilir. CDN'ler uyumsuz SNI'yı kabul ettiği için sertifika yüklemeye gerek yoktur |
 | ✂️ | **ClientHello parçalama** | DPI'yi şaşırtmak için TLS el sıkışması küçük TCP parçalarına bölünür (TLS kayıt sınırlarına saygılı; istenirse kapatılır) |
 | 🪪 | **Alan adı önleme (fronting)** | Ağ geçidi TLS'yi çözüp `Host` başlığına göre engelliyorsa (MEB "Erişim Engeli" 503) engelli alan adı, incelemeden muaf bir SNI (ör. `api.whatsapp.net`) ve yerel sertifika otoritesiyle aktarılır |
-| 🛰️ | **Şifreli uç tüneli (gizlilik kipi)** | Tüm HTTPS/HTTP trafiği, ChaCha20 + dolgulu, çoklu akışlı şifreli WebSocket tüneliyle izinli `workers.dev` ucundaki `mebbypass-edge` işçisinden geçer; ağ geçidi yalnızca opak bir bağlantı görür |
+| 🛰️ | **Şifreli uç tüneli (gizlilik kipi)** | Tüm HTTPS/HTTP trafiği, AES-256-GCM ile çerçeve çerçeve şifrelenip doğrulanan dolgulu, çoklu akışlı WebSocket tüneliyle izinli `workers.dev` ucundaki `mebbypass-edge` işçisinden geçer; ağ geçidi yalnızca opak bir bağlantı görür |
 | ☁️ | **Worker fetch kipi (otomatik)** | Cloudflare adreslerinde ya da Worker hedefe TCP bağlanamadığında istekler tünel içindeki Worker `fetch()` özelliğiyle aktarılır; site listesi yoktur, her hedef için otomatik seçilir. Ücretsiz plandaki 50 alt istek sınırı için kanal 40 istekte bir tazelenir (yeni Worker çağrısı) |
 
 Ek olarak: **çok uçlu tünel yedeği** (`tunnel.json` içindeki `urls` listesi
@@ -53,16 +54,18 @@ testi** (boş SNI, DoT, QUIC, ECH, IPv6…).
 ## 📦 Kurulum (.deb)
 
 ```bash
-sudo dpkg -i mebbypass_0.11.6-1_amd64.deb
+sudo dpkg -i mebbypass_0.11.7-1_amd64.deb
 sudo apt-get install -f   # eksik bağımlılık varsa tamamlar
 ```
 
 Kurulum şunları yerleştirir:
 
-- `/usr/bin/mebbypass` — tek Rust ikilisi (proxy, arayüz, teşhis, nöbetçi)
-- `/usr/bin/mebbypass-gui` — GTK arayüzü (sembolik bağlantı)
+- `/usr/bin/mebbypass` — proxy, teşhis ve nöbetçi; tek yetenekli ikili (`cap_net_admin`)
+- `/usr/bin/mebbypass-gui` — GTK arayüzü (ayrı ikili, yetenek taşımaz)
+- `/usr/bin/mebbypass-guncelle` — otomatik güncelleyici (ayrı ikili, yetenek taşımaz; ağ istekleri `mebbypass-update` sistem kullanıcısıyla çalışan yardımcı kip üzerinden yapılır)
 - `/usr/bin/mebbypass-dur` — başlat/durdur sarmalayıcısı (sembolik bağlantı)
 - `mebbypass` simgesi (uygulama menüsü ve görev çubuğu)
+- Yerel sertifika otoritesi her gerçek kullanıcı için `/home/<kullanıcı>/.mebbypass/ca/` altında üretilip sistem, Firefox ve NSS güvenine eklenir.
 
 Kaldırmak için: `sudo apt remove mebbypass` — çalışan proxy durdurulur,
 sistem proxy ayarları geri alınır, otomatik başlatma ve sertifika güven
@@ -79,6 +82,7 @@ mebbypass --test              # DoH + SNI kendini testi
 mebbypass --tani              # teşhis raporu (masaüstüne Markdown)
 mebbypass --chunk 0           # ClientHello parçalamayı kapatır
 mebbypass --guncelle          # GitHub'dan güncelleme denetle (root ise kur)
+mebbypass-guncelle --guncelle # aynı denetim, ayrı güncelleyici ikilisiyle
 ```
 
 - Varsayılan port 8080'dir; doluysa 8081, 8888, 9090, 3128, 8443, 1080
@@ -87,8 +91,11 @@ mebbypass --guncelle          # GitHub'dan güncelleme denetle (root ise kur)
   `~/.profile` / `~/.bashrc` ortam değişkenleri yazılır; kapatırken önceki
   ayarlar yedekten aynen geri yüklenir.
 - Yerel sertifika otoritesi `~/.mebbypass/ca/` altında üretilir; yaprak
-  sertifikalar rustls/rcgen ile bellekte oluşturulur. Kök olarak çalışırken
-  sistem, Firefox politikası ve Chrome NSS depolarına güven eklenir.
+  sertifikalar rcgen ile engelleyici iş parçacığında üretilir. Kurulum betiği
+  kök olarak her kullanıcının CA'sını sistem, Firefox politikası ve NSS
+  depolarına ekler.
+- `mebbypass --gui` çağrısı, yetenek taşımayan `mebbypass-gui` ikilisine
+  devredilir.
 - `mebbypass-dur start|stop|status|test|tani|geri-al|log` kısayolları da
   aynı ikili tarafından sağlanır.
 
@@ -108,35 +115,107 @@ mebbypass --guncelle          # GitHub'dan güncelleme denetle (root ise kur)
 - `all: true` (varsayılan): tüm HTTPS trafiği ve DoH tünelden geçer; düz HTTP
   istekleri HTTPS'e yönlendirilir.
 - `urls`: birden fazla uç; ilk erişilebilen kullanılır (`url` sona eklenir).
-- Protokol v5: Worker `socket.opened` ile hedef bağlantısının kurulup
-  kurulmadığını bildirir (`OPENOK`/`OPENFAIL`); kurulamazsa istemci aynı
-  bağlantıda tarayıcının ClientHello'sunu yerel TLS'e geri besleyip fetch
-  kipine geçer. Fetch akışları bir kanalda 40 isteğe ulaşınca kanal emekliye
-  ayrılır ve yeni WebSocket oturumu açılır; ücretsiz plandaki 50 alt istek
-  sınırı aşılmaz.
-- Eski `?k=TOKEN` biçimi ve `MEBBYPASS_TUNNEL_URL` ortam değişkeni de okunur.
-- Protokol v4: `[tür 1B][sid 2B][uzunluk 4B][yük]` paketleri ChaCha20 akış
-  şifresiyle şifrelenir, her WebSocket çerçevesine rastgele dolgu eklenir,
-  dış TLS ClientHello parçalı gönderilir. Paket türleri: OPEN, DATA, CLOSE,
-  FETCH, ENDREQ, RESPHEAD.
+- Protokol v6: El sıkışma 12 bayttır (`[b"MBP6"][8 bayt rastgele önek]`).
+  Her yön ayrı AES-256-GCM anahtarı kullanır
+  (`SHA-256("mebbypass-tunnel-v6:" + "c2s"|"s2c" + ":" + token)`), nonce önek +
+  yön sayacıdır. Her WebSocket çerçevesi `[dolgu boyu 2B][rastgele dolgu]
+  [şifreli metin + 16B GCM etiketi]` biçimindedir ve dolgu başlığı AAD'dir;
+  kimlik doğrulaması başarısız çerçeve ya da taşan sayaç bağlantıyı kapatır.
+  Edge işçisi şifrelemeyi WebCrypto (`AES-GCM`) ile yapar. İç paket biçimi
+  `[tür 1B][sid 2B][uzunluk 4B][yük]` korunur: OPEN, DATA, CLOSE, FETCH, ENDREQ,
+  RESPHEAD, OPENOK, OPENFAIL. Boş anahtar kabul edilmez; yalnız relay
+  yapılandırması (Worker ucu olmadan) geçerlidir.
+- Özel, döngüel, bağlantı-yerel ve ayrılmış adreslere (127/8, 10/8, 172.16/12,
+  192.168/16, 169.254/16, 100.64/10, ::1, fe80::/10, fc00::/7, IPv4-eşli IPv6)
+  proxy, relay ve işçi üzerinden erişim reddedilir.
+- Worker `socket.opened` ile hedef bağlantısının kurulup kurulmadığını bildirir
+  (`OPENOK`/`OPENFAIL`); kurulamazsa istemci aynı bağlantıda tarayıcının
+  ClientHello'sunu yerel TLS'e geri besleyip fetch kipine geçer. Fetch akışları
+  bir kanalda 40 isteğe ulaşınca kanal emekliye ayrılır ve yeni WebSocket
+  oturumu açılır; ücretsiz plandaki 50 alt istek sınırı aşılmaz.
+- Eski `?k=TOKEN` biçimi yalnız anahtar olarak kullanılır, adres yoluna
+  taşınmaz; `MEBBYPASS_TUNNEL_URL` ortam değişkeni de okunur.
 
 ## ⚡ Otomatik güncelleme
 
 Paket kurulunca root systemd servisi `mebbypass-guncelle.service` etkinleşir
-(`ExecStart=/usr/bin/mebbypass --guncelle-bekci`). Servis GitHub'ın son sürüm
-API'sini ETag koşullu istekle 15 saniyede bir yoklar; yeni sürüm çıkınca:
+(`ExecStart=/usr/bin/mebbypass-guncelle --guncelle-bekci`). Servis GitHub'ın
+kararlı sürüm Atom akışını ETag koşullu istekle ~4-5 dakikada bir (rastgele
+gecikmeyle) yoklar. Ağ istekleri root olarak değil, güvenlik duvarında yalnız
+443/TCP izni olan `mebbypass-update` sistem kullanıcısıyla çalışan
+`--indir` yardımcı kipiyle yapılır; izinli alan adları GitHub'a aittir
+(`api.github.com`, `github.com`, `*.githubusercontent.com`), yönlendirmeler
+yalnız HTTPS ve aynı alan adlarına izin verir. Yeni kararlı sürüm çıkınca:
 
-1. `amd64 .deb` paketini indirir, GitHub'ın yayınladığı SHA-256 özetiyle
-   doğrular, `dpkg-deb -f` ile paket sürümünü denetler,
-2. `dpkg -i` ile kurar; çalışan proxy'yi yeni ikiliyle yeniden başlatır
-   (kalıcı systemd birimi mevcut değilse bir sonraki açılışta etkin olur),
+1. `amd64 .deb`, `.deb.sha256` ve `.deb.sig` yan dosyalarını indirir; SHA-256
+   özeti ve Ed25519 imzası zorunlu olarak doğrulanır (yan dosya yoksa ya da
+   imza geçersizse kurulum yapılmaz), `dpkg-deb -f` ile paket sürümü denetlenir,
+2. `dpkg -i` ile kurar; çalışan proxy'yi yeni ikiliyle yeniden başlatır,
 3. kendini yeni sürümle yeniden başlatır (`Restart=always`).
 
-Kimlik doğrulaması gerekmez; sürüm yayını yapıldıktan sonra kurulu
-bilgisayarlar en geç ~15 saniye içinde güncellenir. Günlük:
-`/var/log/mebbypass-guncelle.log`. Elle denetim: `sudo mebbypass --guncelle`.
+Sürüm yayınına `.deb`, `.sha256` ve `tools/imzala` ile üretilen `.sig`
+dosyaları birlikte yüklenmelidir. Kullanıcı adı/ev dizini yalnız
+`/etc/passwd` üzerinden okunur (süreç ortamına güvenilmez). Günlük:
+`/var/log/mebbypass-guncelle.log` (1 MB'ta döner). Elle denetim:
+`sudo mebbypass-guncelle --guncelle`.
 
 ## 🗒️ Sürüm notları
+
+**0.11.7 — Tam denetim düzeltmeleri**
+
+Bu sürüm, 0.11.6 kaynak ağacı üzerindeki tam denetimde bulunan hataları ve
+güvenlik açıklarını giderir.
+
+- Arayüz çıkışta çökmüyor: proxy arayüz ve güncelleyici ayrı ikililere
+  ayrıldı (`mebbypass`, `mebbypass-gui`, `mebbypass-guncelle`); iç içe tokio
+  çalışma zamanı kaldırıldı, `panic = "abort"` kaldırıldı.
+- Ağ yetkisi yalnız `/usr/bin/mebbypass` üzerinde; arayüz ve güncelleyici
+  `cap_net_admin` taşımaz.
+- Tünel protokolü v6: ChaCha20 akış şifresi yerine yön başına anahtarlı,
+  sayaçlı nonce'lu AES-256-GCM çerçeve kimlik doğrulaması (edge işçisinde
+  WebCrypto AES-GCM). Boş tünel anahtarı reddedilir; paket ve tampon boyları
+  sınırlıdır; relay ve işçide kuyruklar sınırlı, akış/oturum sızıntıları
+  giderildi.
+- Güncelleme paketi Ed25519 imzası ve zorunlu SHA-256 yan dosyasıyla
+  doğrulanır; HTTP ve yabancı alan adlarına yönlendirme reddedilir; root
+  sürecin kullanıcı proxy'si ve ortam değişkenleri kullanılmaz; ağ istekleri
+  ayrı `mebbypass-update` kullanıcısıyla çalışan yardımcıya devredilir;
+  güvenlik duvarı bu kullanıcıya yalnız 443/TCP izni verir.
+- Güvenlik duvarı: `8.4.4.4` yazım hatası `8.8.4.4` yapıldı; sabit VPS IP
+  kuralı yerine işaretli (`SO_MARK=1`) tünel/relay/DoH soketlerine 443 izni
+  eklendi, arayüzden eklenen relay uçları da çalışır. Wake-on-LAN ve
+  `tahtapilot` kuralları korunur.
+- SSRF koruması: proxy (CONNECT ve düz HTTP), relay ve edge işçisi özel,
+  döngüel, bağlantı-yerel, CGNAT ve ayrılmış adreslere erişimi reddeder; relay
+  hedefi çözüp doğrulanmış IP'ye bağlanır.
+- Korumacı geri alma artık `dpkg --purge` çalıştırmıyor; yalnız kendi kurduğu
+  ayarları güvenle geri alır (sembolik bağlantı güvenli dosya düzenleme, güvenli
+  NSS temizliği).
+- Kurulum betiği her kullanıcının yerel CA'sını üretip sistem, Firefox ve NSS
+  güvenine ekler; Firefox politikası artık var olan sertifika yolunu gösterir.
+- Sembolik bağlantı güvenliği: root süreçlerin `.profile`/`.bashrc` ve NSS
+  dizinlerinde bağlantı izlemesi engellendi.
+- Düz HTTP proxy: IPv6 `[..]:443` hedefleri, `Host: ad:port` portu, TE+CL
+  kaçakçılığı, çoklu site keep-alive karışması ve yanıt başlıklarında CR/LF
+  düzeltildi; SNI yeniden yazımı TLS 1.3 `pre_shared_key` uzantılı
+  ClientHello'da devre dışı ve sahte sertifika veren adlara karşı issuer
+  denetimi eklendi.
+- Edge işçi: `Set-Cookie` başlıkları `getSetCookie()` ile ayrı ayrı aktarılır,
+  `alt-svc` yanıtlardan düşürülür, fetch istekleri ve akışlar sınırlıdır.
+- Arayüz: eklenen relay uçları görünür; "Devam etsin" arka plan sürecinde
+  yedek porta otomatik geçiş açık; durdurma, güvenlik durumu, otomatik başlatma
+  gibi sistem çağrıları arayüz iş parçacığını bloklamaz; günlük görünümü
+  sınırlı; "Temizle" son etkinlik satırlarını da temizler; Chromium politika
+  yolu da denetlenir.
+- Dayanıklılık: düz HTTP, frontal SSL ve teşhis isteklerine zaman aşımları,
+  proxy'ye eşzamanlı istemci sınırı, ClientHello boyut sınırı, TLS bağlam
+  önbelleği sınırı, sınırlı `TtlMap`, `SO_MARK` hatasında günlük kaydı, teşhis
+  raw socket tanıtıcı sızıntısı giderildi; DoT teşhisi sertifika doğrular.
+- Güvenlik duvarı kuralları `nft -c` ile sınanır; relay Docker derlemesi
+  `Cargo.lock` ve `--locked` kullanır; CI relay testlerini, edge sözdizimini,
+  clippy ve `cargo audit` adımını da çalıştırır. Git bağımlılıkları: kullanılmayan
+  `chacha20`, `sha1`, `time` ve `serde` kaldırıldı; `aes-gcm`, `ed25519-dalek`
+  eklendi.
 
 **0.11.6 — Kaynak denetimi düzeltmeleri**
 
@@ -386,11 +465,19 @@ cargo build --release --bin mebbypass
 SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) cargo run --locked --bin paketle
 ```
 
-`paketle` üç çıktı üretir: `dist/mebbypass_<sürüm>-1_amd64.deb`, aynı adlı
-`.deb.sha256` yan dosyası ve konsolda SHA-256 özeti. Yan dosyanın biçimi
-`sha256sum` ile uyumludur: `<64 haneli küçük harfli özet>  <dosya adı>` ve sonunda
-tek satır sonu. GitHub sürümüne `.deb` ile birlikte bu yan dosya da yüklenir;
-otomatik güncelleyici özeti iki yoldan doğrular.
+`paketle` iki çıktı üretir: `dist/mebbypass_<sürüm>-1_amd64.deb` ve aynı adlı
+`.deb.sha256` yan dosyası. Yan dosyanın biçimi `sha256sum` ile uyumludur:
+`<64 haneli küçük harfli özet>  <dosya adı>` ve sonunda tek satır sonu. Sürüm
+yayınına ayrıca Ed25519 imzası (`mebbypass_<sürüm>-1_amd64.deb.sig`) yüklenir:
+
+```bash
+cd tools/imzala
+cargo run --release -- imzala <özel-anahtar> ../../dist/mebbypass_0.11.7-1_amd64.deb ../../dist/mebbypass_0.11.7-1_amd64.deb.sig
+cargo run --release -- dogrula <açık-anahtar-hex> ../../dist/mebbypass_0.11.7-1_amd64.deb ../../dist/mebbypass_0.11.7-1_amd64.deb.sig
+```
+
+Özel anahtar depo dışında (`C:\Users\tayla\.mebbypass\update-signing.key`) tutulur;
+açık anahtar `src/update.rs` içine gömülüdür.
 
 Paketleyici çıktıyı önce geçici dosyaya yazıp diske yazılan dosyayı bağımsız
 okuyucuyla (ar + gzip + tar) açar; `control`, belgeler, sembolik bağlantılar,
@@ -402,7 +489,10 @@ saati kullanılır.
 Pardus ETAP 23 / Debian 12 hedefi için `libgtk-3-dev` ve `libdbus-1-dev`
 başlıkları gerekir. Uç işçisi `edge/src/index.js` (Cloudflare Worker)
 platform gereği JavaScript'tir; `wrangler deploy` ile yayımlanır. GitHub CI
-(`.github/workflows/ci.yml`) her itmede testleri ve 1.88 sürüm denetimini çalıştırır.
+(`.github/workflows/ci.yml`) her itmede 1.88 sürüm denetimini, ana proje ve
+relay testlerini, clippy'yi, edge sözdizimi denetimini ve `cargo audit`
+adımını çalıştırır. Protokol v6'ya geçildiği için edge işçisi ve relay aynı
+sürümle birlikte güncellenmelidir.
 
 Paketteki `usr/share/doc/mebbypass/copyright` yalnızca mebbypass kaynak kodunun
 MIT telif, izin ve garanti reddi metnini içerir. İkili, `Cargo.lock` içindeki

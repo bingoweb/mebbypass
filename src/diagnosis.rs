@@ -97,8 +97,13 @@ async fn proxy_connect(port: u16, host: &str) -> Result<TcpStream, String> {
     s.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
     let mut resp = Vec::new();
     let mut buf = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while util::find_sub(&resp, b"\r\n\r\n").is_none() {
-        let n = s.read(&mut buf).await.map_err(|e| e.to_string())?;
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(r) = tokio::time::timeout(remain, s.read(&mut buf)).await else {
+            return Err("CONNECT yanıtı zaman aşımı".into());
+        };
+        let n = r.map_err(|e| e.to_string())?;
         if n == 0 {
             break;
         }
@@ -163,15 +168,20 @@ async fn plain_http_test(port: u16, host: &str) -> (bool, String) {
     let req = format!(
         "GET http://{host}/ HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
     );
-    if s.write_all(req.as_bytes()).await.is_err() {
+    if tokio::time::timeout(Duration::from_secs(20), s.write_all(req.as_bytes())).await.map(|r| r.is_err()).unwrap_or(true) {
         return (false, "bağlantı hatası".into());
     }
     let mut data = Vec::new();
     let mut buf = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        match s.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remain, s.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => {
                 data.extend_from_slice(&buf[..n]);
                 if data.len() > 131072 {
                     break;
@@ -239,7 +249,7 @@ async fn dot_test() -> (bool, String) {
         let mut tls_s = tls::tls_on_stream(
             tcp,
             "cloudflare-dns.com",
-            false,
+            true,
             &["dot"],
             Duration::from_secs(10),
         )
@@ -422,10 +432,10 @@ pub async fn run_diagnosis<F: Fn(String)>(progress: F) -> String {
 
     progress("Deneysel teknikler sınanıyor…".into());
     let mut sni_bos_ok = None;
-    let mut udp53_ok = false;
-    let mut dot_ok = false;
-    let mut quic_ok = false;
-    let mut quic2_ok = false;
+    let udp53_ok;
+    let dot_ok;
+    let quic_ok;
+    let quic2_ok;
     let mut ech_hosts: Vec<String> = Vec::new();
     let mut ipv6_ok = None;
 
@@ -503,7 +513,11 @@ pub async fn run_diagnosis<F: Fn(String)>(progress: F) -> String {
             t0.elapsed().as_secs_f64()
         );
     }
-    let raw_ok = unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_TCP) } >= 0;
+    let raw_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_TCP) };
+    let raw_ok = raw_fd >= 0;
+    if raw_fd >= 0 {
+        unsafe { libc::close(raw_fd) };
+    }
     record!(
         "Deneysel teknikler",
         "IP parçalama izni (raw socket)".into(),

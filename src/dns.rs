@@ -15,7 +15,7 @@ pub const DOH_CHUNK: usize = 8;
 /// (url, doğrudan IP, SNI)
 pub const DOH_PROVIDERS: &[(&str, &str, &str)] = &[
     ("https://dns.google/resolve", "8.8.8.8", "dns.google"),
-    ("https://dns.google/resolve", "8.4.4.4", "dns.google"),
+    ("https://dns.google/resolve", "8.8.4.4", "dns.google"),
     ("https://1.1.1.1/dns-query", "1.1.1.1", "cloudflare-dns.com"),
 ];
 
@@ -56,13 +56,16 @@ async fn do_answer(url: &str, ip: &str, sni: &str, name: &str, qtype: u16, timeo
     };
 
     let mut rawdata: Vec<u8> = Vec::new();
+    // Cloudflare Worker kendi IP'sine (1.1.1.1) TCP açamaz; o sağlayıcı tünel
+    // dışında, relay varsa relay üzerinden denenir.
+    let via_worker_ok = ip != "1.1.1.1";
     if tunnel::relay_available() {
         // Gizlilik: DoH sorgusu önce VPS relay üzerinden şifreli gitsin.
         rawdata = tunnel::https_request_relay(&ipc, sni, req.as_bytes(), timeout)
             .await
             .unwrap_or_default();
     }
-    if !ok200(&rawdata) && tunnel::available() {
+    if !ok200(&rawdata) && via_worker_ok && tunnel::available() {
         // Gizlilik: DoH sorgusu tünelden şifreli gitsin.
         rawdata = tunnel::https_request(&ipc, sni, req.as_bytes(), timeout)
             .await
@@ -94,13 +97,6 @@ async fn do_answer(url: &str, ip: &str, sni: &str, name: &str, qtype: u16, timeo
                 rawdata.len(),
                 util::parse_raw_response(&rawdata).status
             ));
-        }
-        if !ok200(&rawdata) && tunnel::available() {
-            rawdata = tunnel::https_request(&ipc, sni, req.as_bytes(), timeout)
-                .await
-                .unwrap_or_default();
-        } else if rawdata.is_empty() {
-            return Err("DoH bağlantısı kurulamadı".into());
         }
     }
     let resp = util::parse_raw_response(&rawdata);

@@ -13,15 +13,18 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     rm -rf /usr/share/mebbypass 2>/dev/null || true
     rm -f /etc/opt/chrome/policies/managed/mebbypass.json /etc/chromium/policies/managed/mebbypass.json 2>/dev/null || true
     rm -rf /var/lib/mebbypass-update 2>/dev/null || true
-    rm -f /var/log/mebbypass-guncelle.log 2>/dev/null || true
+    rm -f /var/log/mebbypass-guncelle.log /var/log/mebbypass-guncelle.log.1 2>/dev/null || true
 
-    pkill -f "/usr/bin/mebbypass --sistem" 2>/dev/null || true
+    # Yalniz bu paketin proxy ikilisini sonlandir (desen tam komut satirina bagli).
+    pkill -f '^/usr/bin/mebbypass --sistem$' 2>/dev/null || true
+    pkill -f '^/usr/bin/mebbypass -p [0-9]+ --chunk [0-9]+ --sistem$' 2>/dev/null || true
 
-    # Otomatik başlatma birimleri ve kullanıcı ayarları paketle birlikte
-    # kaldırılmalı. dpkg root olarak çalıştığı için $HOME root'un evidir; asıl
-    # kullanıcılar /home altındadır, onları ayrı ayrı ele al.
+    # Otomatik baslatma birimleri ve kullanici ayarlari paketle birlikte
+    # kaldirilmali. dpkg root olarak calistigi icin $HOME root'un evidir; asil
+    # kullanicilar /home altindadir, onlari ayri ayri ele al.
     for h in /home/*; do
         [ -d "$h" ] || continue
+        [ -L "$h" ] && continue
         u=$(basename "$h")
         id "$u" >/dev/null 2>&1 || continue
         uid=$(id -u "$u" 2>/dev/null || true)
@@ -42,38 +45,44 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     rm -f "$HOME/.config/systemd/user/mebbypass.service" 2>/dev/null || true
     rm -f "$HOME/.config/autostart/mebbypass-autostart.desktop" 2>/dev/null || true
 
-    # Kalıntı durum dosyaları (kilit dosyası yeni kurulumu engellemesin).
+    # Kalinti durum dosyalari (kilit dosyasi yeni kurulumu engellemesin).
     rm -f "$HOME/.mebbypass/mebbypass.lock" 2>/dev/null || true
     rm -f "$HOME/.mebbypass/mebbypass.pid" 2>/dev/null || true
 
-    # Yerel sertifika otoritesinin güven kayıtlarını kaldır (sistem, Firefox
-    # politikası, Chrome NSS depoları).
-    rm -f /usr/local/share/ca-certificates/mebbypass-ca.crt 2>/dev/null || true
+    # Yerel sertifika otoritesinin guven kayitlarini kaldir (sistem, Firefox
+    # politikasi, NSS depolari). Yalniz mebbypass CA'sina ait politikalar silinir.
+    rm -f /usr/local/share/ca-certificates/mebbypass-ca.crt /usr/local/share/ca-certificates/mebbypass-ca-*.crt 2>/dev/null || true
     if command -v update-ca-certificates >/dev/null 2>&1; then
         update-ca-certificates >/dev/null 2>&1 || true
     fi
     for d in /etc/firefox-esr/policies /etc/firefox/policies; do
-        if [ -f "$d/policies.json" ] && grep -q mebbypass "$d/policies.json" 2>/dev/null; then
+        if [ -f "$d/policies.json" ] && grep -q 'mebbypass-ca' "$d/policies.json" 2>/dev/null; then
             rm -f "$d/policies.json"
         fi
     done
     if command -v certutil >/dev/null 2>&1; then
-        for db in /home/*/.pki/nssdb; do
+        for h in /home/*; do
+            [ -d "$h" ] || continue
+            [ -L "$h" ] && continue
+            db="$h/.pki/nssdb"
             [ -d "$db" ] || continue
+            [ -L "$db" ] && continue
+            [ -L "$h/.pki" ] && continue
             certutil -d "sql:$db" -D -n mebbypass >/dev/null 2>&1 || true
             u=$(stat -c %U "$db" 2>/dev/null || true)
             if [ -n "$u" ]; then
-                chown -R "$u":"$u" "$db" 2>/dev/null || true
+                chown -hR "$u":"$u" "$db" 2>/dev/null || true
             fi
         done
     fi
 
     if [ -x /usr/bin/mebbypass ]; then
-        # Kullanıcı ayarlarını (gsettings/Firefox, ~/.profile, ~/.bashrc) her
-        # kullanıcı için geri al; root olarak çalışmak root'un dosyalarını
-        # temizler, asıl kullanıcılar /home altındadır.
+        # Kullanici ayarlarini (gsettings/Firefox, ~/.profile, ~/.bashrc) her
+        # kullanici icin geri al; root olarak calismak root'un dosyalarini
+        # temizler, asil kullanicilar /home altindadir.
         for h in /home/*; do
             [ -d "$h" ] || continue
+            [ -L "$h" ] && continue
             u=$(basename "$h")
             id "$u" >/dev/null 2>&1 || continue
             [ -d "$h/.mebbypass" ] || [ -f "$h/.config/autostart/mebbypass-autostart.desktop" ] || continue
@@ -84,6 +93,10 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
                 /usr/bin/mebbypass --geri-al >/dev/null 2>&1 || true
         done
         /usr/bin/mebbypass --geri-al >/dev/null 2>&1 || true
+    fi
+
+    if id mebbypass-update >/dev/null 2>&1; then
+        userdel mebbypass-update >/dev/null 2>&1 || true
     fi
 fi
 

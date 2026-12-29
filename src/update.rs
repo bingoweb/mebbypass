@@ -1,18 +1,21 @@
 //! GitHub sürümlerinden otomatik güncelleme.
 //!
-//! Kök systemd servisi (`mebbypass --guncelle-bekci`) GitHub'ın son sürüm
-//! API'sini ETag koşullu istekle yoklar; yeni sürüm çıkınca .deb'i indirir,
-//! SHA-256 özetini ve paket sürümünü doğrular, `dpkg -i` ile kurar ve
-//! çalışan proxy'yi yeni ikiliyle yeniden başlatır.
+//! Kök systemd servisi (`mebbypass-guncelle --guncelle-bekci`) GitHub'ın son sürüm
+//! akışını ETag koşullu istekle yoklar. Ağ istekleri root olarak değil,
+//! `mebbypass-update` sistem kullanıcısıyla çalışan `--indir` yardımcısı
+//! üzerinden yapılır; güvenlik duvarı yalnız bu kullanıcıya (ve işaretli
+//! tünel soketine) 443/TCP izni verir. İndirilen .deb'in SHA-256 özeti ve
+//! Ed25519 imzası zorunlu olarak doğrulanır; ancak ondan sonra `dpkg -i` çalışır.
 
-use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use base64::Engine;
+use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -28,9 +31,18 @@ const STATE_DIR: &str = "/var/lib/mebbypass-update";
 const LOG_FILE: &str = "/var/log/mebbypass-guncelle.log";
 const ETAG_FILE: &str = "/var/lib/mebbypass-update/etag-atom";
 const KNOWN_TAG_FILE: &str = "/var/lib/mebbypass-update/last-tag";
-const POLL_OK_SECS: u64 = 15;
+const POLL_OK_SECS: u64 = 240;
 const POLL_ERR_SECS: u64 = 60;
 const POLL_RATE_LIMIT_SECS: u64 = 600;
+const HELPER_BIN: &str = "/usr/bin/mebbypass-guncelle";
+const UPDATE_USER: &str = "mebbypass-update";
+
+/// Güncelleme paketlerini imzalayan Ed25519 açık anahtarı.
+/// Özel anahtar depo dışında tutulur (`tools/imzala` ile imzalanır).
+pub const UPDATE_PUBKEY: [u8; 32] = [
+    0x66, 0x85, 0x8b, 0xbf, 0x55, 0x75, 0xc9, 0x45, 0xeb, 0xb6, 0x56, 0x3d, 0x77, 0xe6, 0xc5, 0xc9,
+    0xc1, 0xbe, 0xb5, 0x4b, 0xbe, 0xe7, 0xa1, 0xcc, 0x1d, 0xa0, 0xb3, 0xb5, 0xef, 0x23, 0xfa, 0x62,
+];
 
 fn ulog(msg: &str) {
     let line = format!(
@@ -40,11 +52,9 @@ fn ulog(msg: &str) {
     println!("{line}");
     if let Ok(meta) = fs::metadata(LOG_FILE) {
         if meta.len() > 1_048_576 {
-            if let Ok(text) = fs::read_to_string(LOG_FILE) {
-                let lines: Vec<&str> = text.lines().collect();
-                let start = lines.len().saturating_sub(2000);
-                let _ = fs::write(LOG_FILE, lines[start..].join("\n") + "\n");
-            }
+            let old = format!("{LOG_FILE}.1");
+            let _ = fs::remove_file(&old);
+            let _ = fs::rename(LOG_FILE, &old);
         }
     }
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(LOG_FILE) {
@@ -78,8 +88,51 @@ fn write_known_tag(tag: &str) {
     let _ = fs::write(KNOWN_TAG_FILE, tag);
 }
 
+// ------------------------------------------------------------ adres ve alan adı kuralları
+
+/// Yalnız GitHub'a ait alan adlarına HTTPS isteği yapılır (SSRF ve yönlendirme
+/// zinciri ile dış sunucuya veri sızmasını önler).
+fn host_allowed(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "api.github.com"
+        || h == "github.com"
+        || (h.ends_with(".githubusercontent.com") && h.len() > ".githubusercontent.com".len())
+}
+
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        && !host.starts_with('.')
+        && !host.starts_with('-')
+}
+
+fn validate_url(url: &str) -> Result<(String, u16, String), String> {
+    let (host, port, path, secure) = util::split_url(url).ok_or("adres geçersiz")?;
+    if !secure {
+        return Err("yalnız HTTPS destekleniyor".into());
+    }
+    if !valid_host(&host) || !host_allowed(&host) {
+        return Err(format!("izin verilmeyen alan adı: {host}"));
+    }
+    if !path.starts_with('/') || path.bytes().any(|b| b < 0x21 || b == 0x7f) {
+        return Err("adres yolu geçersiz".into());
+    }
+    if port != 443 {
+        return Err("yalnız 443 kapısı".into());
+    }
+    Ok((host, port, path))
+}
+
+fn valid_etag(etag: &str) -> bool {
+    !etag.is_empty() && etag.len() <= 200 && !etag.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 // ------------------------------------------------------------ HTTP istemcisi
 
+#[derive(Debug)]
 struct HttpResult {
     status: u16,
     headers: Vec<(String, String)>,
@@ -110,6 +163,9 @@ where
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: mebbypass-guncelle/{VERSION_STR}\r\nAccept: application/vnd.github+json, */*\r\nConnection: close\r\n"
     );
     if let Some(e) = etag {
+        if !valid_etag(e) {
+            return Err("ETag değeri geçersiz".into());
+        }
         req.push_str(&format!("If-None-Match: {e}\r\n"));
     }
     req.push_str("\r\n");
@@ -160,16 +216,17 @@ where
 }
 
 async fn http_get_direct(url: &str, etag: Option<&str>, max_bytes: usize) -> Result<HttpResult, String> {
-    let (host, port, path, secure) = util::split_url(url).ok_or("adres geçersiz")?;
-    if !secure {
-        return Err("yalnız HTTPS destekleniyor".into());
-    }
+    let (host, port, path) = validate_url(url)?;
     let ips = tls::resolve_system(&host).await;
     if ips.is_empty() {
         return Err(format!("{host} çözümlenemedi"));
     }
     let mut last = String::from("bağlanılamadı");
     for ip in ips.into_iter().take(3) {
+        if tls::is_forbidden_ip(ip) {
+            last = "hedef adres özel/ayrılmış ağda".to_string();
+            continue;
+        }
         match tls::tls_connect(ip, port, &host, 0, 0, Duration::from_secs(15), true, &["http/1.1"]).await {
             Ok(stream) => {
                 return request_over(stream, &host, &path, etag, max_bytes, Duration::from_secs(120)).await;
@@ -180,104 +237,178 @@ async fn http_get_direct(url: &str, etag: Option<&str>, max_bytes: usize) -> Res
     Err(last)
 }
 
-fn find_proxy_port() -> Option<u16> {
-    let rd = fs::read_dir("/home").ok()?;
-    for e in rd.flatten() {
-        let dir = e.path().join(".mebbypass");
-        let Some(port) = fs::read_to_string(dir.join("port")).ok().and_then(|s| s.trim().parse::<u16>().ok()) else {
-            continue;
-        };
-        let pid = fs::read_to_string(dir.join("mebbypass.pid"))
-            .ok()
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .unwrap_or(0);
-        if port > 0 && util::pid_alive(pid) {
-            return Some(port);
+/// Ağ isteklerini `mebbypass-update` kullanıcısıyla çalışan yardımcı ikiliye
+/// devreder; root süreçte doğrudan ağ erişimi (ve kullanıcı proxy'si) kullanılmaz.
+fn helper_available() -> bool {
+    Path::new(HELPER_BIN).is_file()
+        && Command::new("runuser").arg("--help").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok()
+        && passwd_name(UPDATE_USER).is_some()
+}
+
+fn passwd_name(name: &str) -> Option<u32> {
+    let text = fs::read_to_string("/etc/passwd").ok()?;
+    for line in text.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() >= 7 && f[0] == name {
+            return f[2].parse::<u32>().ok();
         }
     }
     None
 }
 
-async fn http_get_via_proxy(
-    url: &str,
-    etag: Option<&str>,
-    max_bytes: usize,
-    proxy_port: u16,
-) -> Result<HttpResult, String> {
-    let (host, port, path, secure) = util::split_url(url).ok_or("adres geçersiz")?;
-    let tcp = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::net::TcpStream::connect(("127.0.0.1", proxy_port)),
-    )
-    .await
-    .map_err(|_| "proxy bağlantısı zaman aşımı".to_string())?
-    .map_err(|e| format!("proxy: {e}"))?;
-    let mut tcp = tcp;
-    let creq = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}\r\n\r\n");
-    tcp.write_all(creq.as_bytes()).await.map_err(|e| e.to_string())?;
-    let mut resp = Vec::new();
-    let mut buf = [0u8; 1024];
-    while util::find_sub(&resp, b"\r\n\r\n").is_none() && resp.len() < 8192 {
-        let n = tokio::time::timeout(Duration::from_secs(10), tcp.read(&mut buf))
-            .await
-            .map_err(|_| "CONNECT zaman aşımı".to_string())?
-            .map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Err("proxy bağlantıyı kapattı".into());
+fn http_get_via_helper(url: &str, etag: Option<&str>, max_bytes: usize) -> Result<HttpResult, String> {
+    // Adres istemci tarafında da doğrulanır; yardımcı aynı kuralları uygular.
+    let _ = validate_url(url)?;
+    if let Some(e) = etag {
+        if !valid_etag(e) {
+            return Err("ETag değeri geçersiz".into());
         }
-        resp.extend_from_slice(&buf[..n]);
     }
-    let first = String::from_utf8_lossy(resp.split(|&b| b == b'\n').next().unwrap_or(b"")).to_string();
-    if !first.contains(" 200") {
-        return Err(format!("CONNECT yanıtı: {first:?}"));
+    let mut cmd = Command::new("runuser");
+    cmd.arg("-u").arg(UPDATE_USER).arg("--")
+        .arg("env").arg("-i")
+        .arg("PATH=/usr/sbin:/usr/bin:/sbin:/bin")
+        .arg("HOME=/nonexistent")
+        .arg(HELPER_BIN)
+        .arg("--indir").arg(url)
+        .arg("--azami").arg(max_bytes.to_string());
+    if let Some(e) = etag {
+        cmd.arg("--etag").arg(e);
     }
-    if secure {
-        let tls_s = tls::tls_on_stream(tcp, &host, true, &["http/1.1"], Duration::from_secs(15)).await?;
-        request_over(tls_s, &host, &path, etag, max_bytes, Duration::from_secs(180)).await
-    } else {
-        request_over(tcp, &host, &path, etag, max_bytes, Duration::from_secs(120)).await
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("güncelleme yardımcısı başlatılamadı: {e}"))?;
+    let mut out_pipe = child.stdout.take().ok_or("yardımcı çıktısı yok")?;
+    let mut err_pipe = child.stderr.take().ok_or("yardımcı hata kanalı yok")?;
+    let out_reader = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut out_pipe, &mut v);
+        v
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut err_pipe, &mut v);
+        v
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("güncelleme yardımcısı zaman aşımı".into());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("yardımcı beklenemedi: {e}")),
+        }
+    };
+    let raw = out_reader.join().unwrap_or_default();
+    let err = String::from_utf8_lossy(&err_reader.join().unwrap_or_default()).trim().to_string();
+    if !status.success() {
+        return Err(if err.is_empty() { format!("güncelleme yardımcısı çıkış {}", status.code().unwrap_or(-1)) } else { err });
     }
+    parse_helper_output(&raw)
 }
 
-/// Önce doğrudan dener; MEB gibi ağlarda engellenirse yerel mebbypass
-/// proxy'si (şifreli tünel) üzerinden dener.
-async fn http_get(url: &str, etag: Option<&str>, max_bytes: usize) -> Result<HttpResult, String> {
-    let direct = http_get_direct(url, etag, max_bytes).await;
-    let need_fallback = match &direct {
-        Ok(r) => matches!(r.status, 403 | 451 | 503 | 0),
-        Err(_) => true,
-    };
-    if need_fallback {
-        if let Some(pp) = find_proxy_port() {
-            match http_get_via_proxy(url, etag, max_bytes, pp).await {
-                Ok(r) => return Ok(r),
-                Err(e) => {
-                    return match direct {
-                        Ok(r) => Ok(r),
-                        Err(d) => Err(format!("{d}; proxy: {e}")),
-                    };
-                }
+fn parse_helper_output(raw: &[u8]) -> Result<HttpResult, String> {
+    let sep = util::find_sub(raw, b"\n\n").ok_or("yardımcı yanıtı bozuk")?;
+    let head = String::from_utf8_lossy(&raw[..sep]);
+    let mut status = 0u16;
+    let mut etag: Option<String> = None;
+    let mut location: Option<String> = None;
+    for line in head.lines() {
+        if let Some(v) = line.strip_prefix("STATUS ") {
+            status = v.trim().parse::<u16>().map_err(|_| "yardımcı durum kodu bozuk")?;
+        } else if let Some(v) = line.strip_prefix("ETAG ") {
+            if !v.trim().is_empty() {
+                etag = Some(v.trim().to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("LOCATION ") {
+            if !v.trim().is_empty() {
+                location = Some(v.trim().to_string());
             }
         }
     }
-    direct
+    let mut headers = Vec::new();
+    if let Some(e) = etag {
+        headers.push(("etag".to_string(), e));
+    }
+    if let Some(l) = location {
+        headers.push(("location".to_string(), l));
+    }
+    Ok(HttpResult { status, headers, body: raw[sep + 2..].to_vec() })
 }
 
-/// Yönlendirmeleri izleyen indirme (GitHub varlıkları objects'e 302 verir).
+/// `mebbypass-guncelle --indir` yardımcı kipi: yalnız HTTPS GET yapar,
+/// yanıt durumunu/başlıklarını ve gövdeyi standart çıktıya yazar.
+pub fn run_fetch_helper(url: &str, etag: Option<&str>, max_bytes: usize) -> i32 {
+    if is_root() {
+        eprintln!("güncelleme yardımcısı root olarak çalıştırılamaz");
+        return 3;
+    }
+    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("çalışma zamanı: {e}");
+            return 1;
+        }
+    };
+    match rt.block_on(http_get_direct(url, etag, max_bytes)) {
+        Ok(r) => {
+            let etag = r.header("etag").unwrap_or("");
+            let loc = r.header("location").unwrap_or("");
+            let mut head = format!("STATUS {}\nETAG {}\nLOCATION {}\n\n", r.status, etag, loc);
+            let _ = std::io::stdout().write_all(head.as_bytes());
+            let _ = std::io::stdout().write_all(&r.body);
+            let _ = std::io::stdout().flush();
+            head.clear();
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+async fn http_get(url: &str, etag: Option<&str>, max_bytes: usize) -> Result<HttpResult, String> {
+    if is_root() {
+        if !helper_available() {
+            return Err("güncelleme ağ yardımcısı kurulu değil (mebbypass-update / mebbypass-guncelle)".into());
+        }
+        let url2 = url.to_string();
+        let etag2 = etag.map(|s| s.to_string());
+        tokio::task::spawn_blocking(move || http_get_via_helper(&url2, etag2.as_deref(), max_bytes))
+            .await
+            .map_err(|e| format!("yardımcı görevi: {e}"))?
+    } else {
+        http_get_direct(url, etag, max_bytes).await
+    }
+}
+
+/// Yönlendirmeleri izleyen indirme; her adım HTTPS, izinli alan adı ve doğrulanmış yol olmalı.
 async fn download_follow(url: &str, max_bytes: usize) -> Result<HttpResult, String> {
     let mut cur = url.to_string();
     for _ in 0..6 {
+        validate_url(&cur)?;
         let r = http_get(&cur, None, max_bytes).await?;
         if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = r.header("location") {
                 let loc = loc.trim();
-                if loc.starts_with("http://") || loc.starts_with("https://") {
-                    cur = loc.to_string();
-                } else if let Some((host, _, _, _)) = util::split_url(&cur) {
+                if loc.bytes().any(|b| b < 0x21 || b == 0x7f) {
+                    return Err("yönlendirme adresi geçersiz".into());
+                }
+                if let Some(rest) = loc.strip_prefix("https://") {
+                    cur = format!("https://{rest}");
+                } else if loc.starts_with('/') {
+                    let (host, _, _, _) = util::split_url(&cur).ok_or("adres geçersiz")?;
                     cur = format!("https://{host}{loc}");
                 } else {
-                    break;
+                    return Err(format!("izin verilmeyen yönlendirme: {loc}"));
                 }
+                validate_url(&cur)?;
                 continue;
             }
         }
@@ -298,8 +429,21 @@ fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
     Some((a, b, c))
 }
 
+/// Kararlı sürüm etiketi: yalnız `X.Y.Z` (ön sürüm ekleri `-`, `+` kabul edilmez).
+fn stable_version(tag: &str) -> Option<String> {
+    let t = tag.trim().trim_start_matches(['v', 'V']);
+    let parts: Vec<&str> = t.split('.').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    if parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+        Some(t.to_string())
+    } else {
+        None
+    }
+}
+
 struct AssetInfo {
-    name: String,
     url: String,
     digest: Option<String>,
 }
@@ -316,7 +460,7 @@ fn parse_release(v: &serde_json::Value) -> Result<ReleaseInfo, String> {
         return Err("ön sürüm yok sayıldı".into());
     }
     let tag = v.get("tag_name").and_then(|t| t.as_str()).ok_or("tag_name yok")?;
-    let raw = tag.trim().trim_start_matches(['v', 'V']).to_string();
+    let raw = stable_version(tag).ok_or("sürüm etiketi kararlı biçimde değil")?;
     let assets = v.get("assets").and_then(|a| a.as_array()).ok_or("assets yok")?;
     let mut found: Option<AssetInfo> = None;
     for a in assets {
@@ -329,7 +473,6 @@ fn parse_release(v: &serde_json::Value) -> Result<ReleaseInfo, String> {
             continue;
         }
         found = Some(AssetInfo {
-            name: name.to_string(),
             url: url.to_string(),
             digest: a.get("digest").and_then(|d| d.as_str()).map(|s| s.to_string()),
         });
@@ -344,44 +487,47 @@ pub struct UpdateCheck {
     pub installed: bool,
 }
 
-/// Atom akışından en son sürüm etiketini okur (API kotası kullanmaz).
+/// Atom akışındaki ilk kararlı sürüm etiketini okur (API kotası kullanmaz).
+/// Ön sürüm etiketleri (`-rc1` vb.) atlanır.
 async fn latest_tag_feed() -> Result<Option<String>, String> {
     let etag = read_etag();
     let res = http_get(FEED_URL, etag.as_deref(), 1 << 20).await?;
     if let Some(e) = res.header("etag") {
-        if etag.as_deref() != Some(e) {
+        if valid_etag(e) && etag.as_deref() != Some(e) {
             write_etag(e);
         }
     }
     if res.status == 304 {
-        // Akış değişmedi; son görülen sürüm etiketi hâlâ geçerli. Kurulum
-        // önceki denemede başarısız olduysa (ör. paket henüz yüklenmemişti)
-        // aynı sürüm yeniden denenir.
+        // Akış değişmedi; son görülen kararlı sürüm etiketi hâlâ geçerli.
         return Ok(read_known_tag());
     }
     if res.status != 200 {
         return Err(format!("GitHub akışı HTTP {}", res.status));
     }
     let text = String::from_utf8_lossy(&res.body);
-    let start = text.find("<entry>").unwrap_or(0);
-    let sub = &text[start..];
-    if let Some(i) = sub.find("/releases/tag/") {
-        let rest = &sub[i + "/releases/tag/".len()..];
-        let tag: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
-            .collect();
-        let tag = tag.trim_start_matches(['v', 'V']).trim().to_string();
-        if !tag.is_empty() {
-            write_known_tag(&tag);
-            return Ok(Some(tag));
+    let mut pos = 0usize;
+    while let Some(i) = text[pos..].find("<entry>") {
+        let entry_start = pos + i;
+        let entry_end = text[entry_start..].find("</entry>").map(|e| entry_start + e).unwrap_or(text.len());
+        let entry = &text[entry_start..entry_end];
+        if let Some(j) = entry.find("/releases/tag/") {
+            let rest = &entry[j + "/releases/tag/".len()..];
+            let tag: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+                .collect();
+            if let Some(v) = stable_version(&tag) {
+                write_known_tag(&v);
+                return Ok(Some(v));
+            }
         }
+        pos = entry_end.max(entry_start + 1);
     }
-    Err("Atom akışında sürüm etiketi bulunamadı".into())
+    Err("Atom akışında kararlı sürüm etiketi bulunamadı".into())
 }
 
 /// Yeni sürüm bulununca API'den varlık adresi/özetini almayı dener; API
-/// kotası dolmuşsa None döner (adres ve .sha256 yan dosyasıyla devam edilir).
+/// kotası dolmuşsa None döner (adres ve yan dosyalarla devam edilir).
 async fn try_api_asset(version: &str) -> Option<AssetInfo> {
     let res = http_get(API_URL, None, 1 << 20).await.ok()?;
     if res.status != 200 {
@@ -395,7 +541,24 @@ async fn try_api_asset(version: &str) -> Option<AssetInfo> {
     Some(rel.asset)
 }
 
-/// Bir kez denetler; `install` ve root ise indirip kurar.
+fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn verify_ed25519(data: &[u8], sig_b64: &str) -> Result<(), String> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(sig_b64.trim())
+        .map_err(|_| "imza base64 çözülemedi".to_string())?;
+    let arr: [u8; 64] = raw.try_into().map_err(|_| "imza uzunluğu yanlış".to_string())?;
+    let sig = Signature::from_bytes(&arr);
+    let vk = VerifyingKey::from_bytes(&UPDATE_PUBKEY).map_err(|e| format!("açık anahtar: {e}"))?;
+    vk.verify_strict(data, &sig).map_err(|_| "Ed25519 imzası geçersiz".to_string())
+}
+
+/// Bir kez denetler; `install` ve root ise indirip kurar. İndirme ve kurulum
+/// yalnız SHA-256 + Ed25519 imzası doğrulandıktan sonra yapılır.
 pub async fn check_once(install: bool) -> Result<UpdateCheck, String> {
     ensure_state_dir();
     let Some(feed_ver) = latest_tag_feed().await? else {
@@ -409,12 +572,15 @@ pub async fn check_once(install: bool) -> Result<UpdateCheck, String> {
     ulog(&format!(
         "yeni sürüm bulundu: v{feed_ver} (kurulu {VERSION_STR})"
     ));
+    if !install || !is_root() {
+        ulog(&format!("güncelleme mevcut: v{feed_ver} (kurulum için root gerekli)"));
+        return Ok(UpdateCheck { new_version: Some(feed_ver), installed: false });
+    }
     let rel = match try_api_asset(&feed_ver).await {
         Some(asset) => ReleaseInfo { version_raw: feed_ver.clone(), asset },
         None => ReleaseInfo {
             version_raw: feed_ver.clone(),
             asset: AssetInfo {
-                name: format!("mebbypass_{feed_ver}-1_amd64.deb"),
                 url: format!(
                     "https://github.com/bingoweb/mebbypass/releases/download/v{feed_ver}/mebbypass_{feed_ver}-1_amd64.deb"
                 ),
@@ -422,49 +588,53 @@ pub async fn check_once(install: bool) -> Result<UpdateCheck, String> {
             },
         },
     };
-    let mut sidecar_digest: Option<String> = None;
-    if rel.asset.digest.is_none() {
-        // Yayınla birlikte yüklenen .sha256 yan dosyası (API kotası gerekmez).
-        let sha_url = format!("{}.sha256", rel.asset.url);
-        if let Ok(r) = download_follow(&sha_url, 4096).await {
-            if r.status == 200 {
-                let txt = String::from_utf8_lossy(&r.body);
-                if let Some(tok) = txt.split_whitespace().next() {
-                    if tok.len() == 64 && tok.chars().all(|c| c.is_ascii_hexdigit()) {
-                        sidecar_digest = Some(format!("sha256:{}", tok.to_ascii_lowercase()));
-                    }
-                }
+    validate_url(&rel.asset.url)?;
+    if !rel.asset.url.ends_with(".deb") {
+        return Err("paket adresi .deb ile bitmiyor".into());
+    }
+
+    // SHA-256 yan dosyası zorunlu.
+    let sha_url = format!("{}.sha256", rel.asset.url);
+    let sha_res = download_follow(&sha_url, 4096).await.map_err(|e| format!("SHA-256 yan dosyası indirilemedi: {e}"))?;
+    if sha_res.status != 200 {
+        return Err(format!("SHA-256 yan dosyası yok: HTTP {}", sha_res.status));
+    }
+    let sha_text = String::from_utf8_lossy(&sha_res.body);
+    let sidecar_digest = sha_text
+        .split_whitespace()
+        .next()
+        .filter(|t| t.len() == 64 && t.bytes().all(|c| c.is_ascii_hexdigit()))
+        .map(|t| t.to_ascii_lowercase())
+        .ok_or("SHA-256 yan dosyası biçimi geçersiz")?;
+    if let Some(ref api_digest) = rel.asset.digest {
+        if let Some(expected) = api_digest.strip_prefix("sha256:") {
+            if !sidecar_digest.eq_ignore_ascii_case(expected) {
+                return Err("SHA-256 yan dosyası GitHub özetiyle uyuşmuyor".into());
             }
         }
     }
-    let asset_digest = rel.asset.digest.clone().or(sidecar_digest);
 
-    // İndir (GitHub varlık adresleri objects.githubusercontent.com'a yönlendirir).
+    // Ed25519 imza yan dosyası zorunlu.
+    let sig_url = format!("{}.sig", rel.asset.url);
+    let sig_res = download_follow(&sig_url, 4096).await.map_err(|e| format!("imza yan dosyası indirilemedi: {e}"))?;
+    if sig_res.status != 200 {
+        return Err(format!("imza yan dosyası yok: HTTP {}", sig_res.status));
+    }
+    let sig_b64 = String::from_utf8_lossy(&sig_res.body).to_string();
+
+    // İndir (GitHub varlık adresleri objects/release-assets'e yönlendirir).
     let dl = download_follow(&rel.asset.url, 64 << 20).await?;
     if dl.status != 200 {
         return Err(format!("paket indirilemedi: HTTP {}", dl.status));
     }
-    if let Some(ref digest) = asset_digest {
-        if let Some(expected) = digest.strip_prefix("sha256:") {
-            let mut h = Sha256::new();
-            h.update(&dl.body);
-            let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-            if !got.eq_ignore_ascii_case(expected) {
-                return Err(format!("SHA-256 uyuşmuyor: beklenen {expected}, gelen {got}"));
-            }
-            ulog("paket SHA-256 özeti doğrulandı");
-        }
-    } else {
-        ulog("uyarı: GitHub varlık özeti yok; yalnız HTTPS + paket sürümü denetimi");
+    let got = sha256_hex(&dl.body);
+    if !got.eq_ignore_ascii_case(&sidecar_digest) {
+        return Err(format!("SHA-256 uyuşmuyor: beklenen {sidecar_digest}, gelen {got}"));
     }
+    ulog("paket SHA-256 özeti doğrulandı");
+    verify_ed25519(&dl.body, &sig_b64)?;
+    ulog("paket Ed25519 imzası doğrulandı");
 
-    if !install || !is_root() {
-        ulog(&format!(
-            "güncelleme mevcut: v{} (kurulum için root gerekli)",
-            rel.version_raw
-        ));
-        return Ok(UpdateCheck { new_version: Some(rel.version_raw), installed: false });
-    }
     let tmp_path = Path::new(STATE_DIR).join(".yeni.deb");
     fs::write(&tmp_path, &dl.body).map_err(|e| format!("geçici paket yazılamadı: {e}"))?;
 
@@ -488,20 +658,6 @@ pub async fn check_once(install: bool) -> Result<UpdateCheck, String> {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!("dpkg-deb çalıştırılamadı: {e}"));
         }
-    }
-
-    if !install {
-        ulog(&format!(
-            "güncelleme mevcut: v{} (kurulum için root gerekli)",
-            rel.version_raw
-        ));
-        let _ = fs::remove_file(&tmp_path);
-        return Ok(UpdateCheck { new_version: Some(rel.version_raw), installed: false });
-    }
-    if !is_root() {
-        ulog("güncelleme bulundu ama kurulum için root yetkisi yok");
-        let _ = fs::remove_file(&tmp_path);
-        return Ok(UpdateCheck { new_version: Some(rel.version_raw), installed: false });
     }
 
     ulog(&format!("kuruluyor: v{}", rel.version_raw));
@@ -535,6 +691,23 @@ struct ProxyProc {
     home: String,
 }
 
+fn valid_user_name(s: &str) -> bool {
+    let mut it = s.chars();
+    match it.next() {
+        Some(c) if c.is_ascii_lowercase() || c == '_' => {}
+        _ => return false,
+    }
+    s.len() <= 32 && it.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+fn valid_home(s: &str) -> bool {
+    s.starts_with('/')
+        && s.len() <= 256
+        && s.bytes().all(|b| b >= 0x20 && b != 0x7f)
+        && !s.split('/').any(|p| p == "..")
+        && !s.contains('\\')
+}
+
 fn passwd_info(uid: u32) -> Option<(String, String, String)> {
     let text = fs::read_to_string("/etc/passwd").ok()?;
     for line in text.lines() {
@@ -554,26 +727,14 @@ fn passwd_info(uid: u32) -> Option<(String, String, String)> {
                             None
                         }
                     })
-                })
-                .unwrap_or(gid);
+                })?;
+            if !valid_user_name(&name) || !valid_user_name(&group) || !valid_home(&home) {
+                return None;
+            }
             return Some((name, group, home));
         }
     }
     None
-}
-
-fn read_environ(pid: i32) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    if let Ok(bytes) = fs::read(format!("/proc/{pid}/environ")) {
-        for part in bytes.split(|&b| b == 0) {
-            if let Ok(s) = std::str::from_utf8(part) {
-                if let Some((k, v)) = s.split_once('=') {
-                    out.insert(k.to_string(), v.to_string());
-                }
-            }
-        }
-    }
-    out
 }
 
 fn find_running_proxy() -> Option<ProxyProc> {
@@ -581,24 +742,35 @@ fn find_running_proxy() -> Option<ProxyProc> {
     for e in rd.flatten() {
         let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
         let Ok(cmd_bytes) = fs::read(format!("/proc/{pid}/cmdline")) else { continue };
-        let cmd = String::from_utf8_lossy(&cmd_bytes).replace('\0', " ");
-        if !cmd.contains("/usr/bin/mebbypass") || !cmd.contains("--sistem") {
+        let args: Vec<String> = cmd_bytes
+            .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).to_string())
+            .collect();
+        let Some(argv0) = args.first() else { continue };
+        let base = argv0.rsplit('/').next().unwrap_or("");
+        if base != "mebbypass" {
             continue;
         }
-        if cmd.contains("--bekci") || cmd.contains("guncelle") || cmd.contains("--gui") {
+        if !args.iter().skip(1).any(|a| a == "--sistem") {
             continue;
+        }
+        if args.iter().skip(1).any(|a| a == "--bekci" || a.starts_with("--guncelle") || a == "--gui") {
+            continue;
+        }
+        // Çalıştırılabilir dosya /usr/bin/mebbypass ise (silinmişse eski inode) kabul et.
+        if let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) {
+            if let Some(name) = exe.file_name().and_then(|s| s.to_str()) {
+                if name != "mebbypass" {
+                    continue;
+                }
+            }
         }
         let uid = match fs::metadata(format!("/proc/{pid}")).map(|m| m.uid()) {
-            Ok(u) => u,
-            Err(_) => continue,
+            Ok(u) if u != 0 => u,
+            _ => continue,
         };
-        let env = read_environ(pid);
-        let (pname, pgroup, phome) = passwd_info(uid).unwrap_or_else(|| {
-            (format!("{uid}"), format!("{uid}"), format!("/home/{uid}"))
-        });
-        let user = env.get("USER").cloned().unwrap_or(pname);
-        let home = env.get("HOME").cloned().unwrap_or(phome);
-        let group = if pgroup == uid.to_string() { uid.to_string() } else { pgroup };
+        let (user, group, home) = passwd_info(uid)?;
         return Some(ProxyProc { pid, uid, user, group, home });
     }
     None
@@ -615,8 +787,8 @@ fn find_autostart_user() -> Option<ProxyProc> {
             continue;
         }
         let uid = match fs::metadata(e.path()).map(|m| m.uid()) {
-            Ok(u) => u,
-            Err(_) => continue,
+            Ok(u) if u != 0 => u,
+            _ => continue,
         };
         let (user, group, home) = passwd_info(uid)?;
         return Some(ProxyProc { pid: 0, uid, user, group, home });
@@ -624,26 +796,42 @@ fn find_autostart_user() -> Option<ProxyProc> {
     None
 }
 
-/// systemd-run ile proxy'yi kullanıcı oturumunda ayrı bir birim olarak başlatır.
+/// Proxy'yi kullanıcı oturumunda başlatır: varsa kullanıcı birimi
+/// `mebbypass.service`, yoksa kullanıcıya özel `systemd-run` birimi
+/// (sistem geneli birimle çakışmaz).
 fn start_proxy_process(p: &ProxyProc) -> bool {
-    let _ = Command::new("systemctl").args(["stop", "mebbypass-proxy.service"]).output();
-    let _ = Command::new("systemctl").args(["reset-failed", "mebbypass-proxy.service"]).output();
     let xdg = format!("/run/user/{}", p.uid);
     let dbus = format!("unix:path=/run/user/{}/bus", p.uid);
-    let mut cmd = Command::new("systemd-run");
-    cmd.args(["--quiet", "--collect", "--unit=mebbypass-proxy"])
-        .arg(format!("--uid={}", p.user))
-        .arg(format!("--gid={}", p.group));
-    for kv in [
-        format!("Environment=HOME={}", p.home),
-        format!("Environment=USER={}", p.user),
-        format!("Environment=XDG_RUNTIME_DIR={xdg}"),
-        format!("Environment=DBUS_SESSION_BUS_ADDRESS={dbus}"),
-        format!("WorkingDirectory={}", p.home),
-    ] {
-        cmd.arg("-p").arg(kv);
-    }
-    let res = cmd.arg("/usr/bin/mebbypass").arg("--sistem").output();
+    let user_unit = PathBuf::from(&p.home).join(".config/systemd/user/mebbypass.service");
+    let res = if user_unit.is_file() {
+        Command::new("runuser")
+            .arg("-u").arg(&p.user).arg("--")
+            .arg("env")
+            .arg(format!("HOME={}", p.home))
+            .arg(format!("USER={}", p.user))
+            .arg(format!("XDG_RUNTIME_DIR={xdg}"))
+            .arg(format!("DBUS_SESSION_BUS_ADDRESS={dbus}"))
+            .arg("systemctl").arg("--user").arg("restart").arg("mebbypass.service")
+            .output()
+    } else {
+        let unit = format!("mebbypass-proxy-{}", p.uid);
+        let _ = Command::new("systemctl").args(["stop", &format!("{unit}.service")]).output();
+        let _ = Command::new("systemctl").args(["reset-failed", &format!("{unit}.service")]).output();
+        let mut cmd = Command::new("systemd-run");
+        cmd.args(["--quiet", "--collect", &format!("--unit={unit}")])
+            .arg(format!("--uid={}", p.user))
+            .arg(format!("--gid={}", p.group));
+        for kv in [
+            format!("Environment=HOME={}", p.home),
+            format!("Environment=USER={}", p.user),
+            format!("Environment=XDG_RUNTIME_DIR={xdg}"),
+            format!("Environment=DBUS_SESSION_BUS_ADDRESS={dbus}"),
+            format!("WorkingDirectory={}", p.home),
+        ] {
+            cmd.arg("-p").arg(kv);
+        }
+        cmd.arg("/usr/bin/mebbypass").arg("--sistem").output()
+    };
     match res {
         Ok(o) if o.status.success() => {
             let port_file = PathBuf::from(&p.home).join(".mebbypass/port");
@@ -669,14 +857,14 @@ fn start_proxy_process(p: &ProxyProc) -> bool {
         }
         Ok(o) => {
             ulog(&format!(
-                "uyarı: systemd-run başarısız ({}); proxy bir sonraki açılışta yeni sürümle başlar",
+                "uyarı: proxy yeniden başlatılamadı ({}); proxy bir sonraki açılışta yeni sürümle başlar",
                 String::from_utf8_lossy(&o.stderr).trim()
             ));
             false
         }
         Err(e) => {
             ulog(&format!(
-                "uyarı: systemd-run çalıştırılamadı ({e}); proxy bir sonraki açılışta yeni sürümle başlar"
+                "uyarı: proxy başlatma komutu çalıştırılamadı ({e}); proxy bir sonraki açılışta yeni sürümle başlar"
             ));
             false
         }
@@ -740,7 +928,14 @@ pub async fn run_watcher() {
                 std::process::exit(0);
             }
             Ok(_) => {
-                tokio::time::sleep(Duration::from_secs(POLL_OK_SECS)).await;
+                let jitter = {
+                    let secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    (secs.wrapping_add(std::process::id() as u64 * 7)) % 61
+                };
+                tokio::time::sleep(Duration::from_secs(POLL_OK_SECS + jitter)).await;
             }
             Err(e) => {
                 let secs = if e.contains("429") || e.contains("HTTP 403") {
@@ -757,7 +952,7 @@ pub async fn run_watcher() {
     }
 }
 
-/// `mebbypass --guncelle` için tek seferlik denetim.
+/// `mebbypass-guncelle --guncelle` için tek seferlik denetim.
 pub async fn run_cli() -> i32 {
     match check_once(true).await {
         Ok(u) => match u.new_version {
@@ -766,7 +961,7 @@ pub async fn run_cli() -> i32 {
                 0
             }
             Some(v) => {
-                println!("Yeni sürüm var: v{v}. Kurmak için: sudo mebbypass --guncelle");
+                println!("Yeni sürüm var: v{v}. Kurmak için: sudo mebbypass-guncelle --guncelle");
                 0
             }
             None => {
@@ -778,5 +973,52 @@ pub async fn run_cli() -> i32 {
             eprintln!("Güncelleme denetlenemedi: {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_version_only_accepts_xyz() {
+        assert_eq!(stable_version("v0.11.7"), Some("0.11.7".into()));
+        assert_eq!(stable_version("0.12.0"), Some("0.12.0".into()));
+        assert_eq!(stable_version("v0.12.0-rc1"), None);
+        assert_eq!(stable_version("v0.12.0+build2"), None);
+        assert_eq!(stable_version("sürüm"), None);
+    }
+
+    #[test]
+    fn host_allowlist_blocks_others() {
+        assert!(host_allowed("api.github.com"));
+        assert!(host_allowed("github.com"));
+        assert!(host_allowed("objects.githubusercontent.com"));
+        assert!(host_allowed("release-assets.githubusercontent.com"));
+        assert!(!host_allowed("evilgithub.com"));
+        assert!(!host_allowed("github.com.evil.net"));
+        assert!(!host_allowed("localhost"));
+        assert!(!host_allowed(".githubusercontent.com"));
+        assert!(!valid_host("user@host"));
+        assert!(!valid_host("host:443"));
+    }
+
+    #[test]
+    fn validate_url_rejects_plain_http_and_other_hosts() {
+        assert!(validate_url("http://github.com/x").is_err());
+        assert!(validate_url("https://example.com/x").is_err());
+        assert!(validate_url("https://github.com:8443/x").is_err());
+        assert!(validate_url("https://github.com/bingoweb/mebbypass/releases.atom").is_ok());
+    }
+
+    #[test]
+    fn helper_output_parsing() {
+        let raw = b"STATUS 302\nETAG -\nLOCATION https://objects.githubusercontent.com/a\n\nbody";
+        let raw2 = "STATUS 302\nETAG \nLOCATION https://objects.githubusercontent.com/a\n\nbody".as_bytes();
+        let r = parse_helper_output(raw2).unwrap();
+        assert_eq!(r.status, 302);
+        assert_eq!(r.header("location"), Some("https://objects.githubusercontent.com/a"));
+        assert_eq!(r.body, b"body");
+        assert!(parse_helper_output(raw).is_ok());
     }
 }

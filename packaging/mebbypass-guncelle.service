@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/mebbypass --guncelle-bekci
+ExecStart=/usr/bin/mebbypass-guncelle --guncelle-bekci
 Restart=always
 RestartSec=5
 

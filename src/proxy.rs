@@ -119,15 +119,21 @@ impl Server {
         let running = self.running.clone();
         let chunk = self.chunk;
         let handle = tokio::spawn(async move {
+            let limit = Arc::new(tokio::sync::Semaphore::new(512));
             loop {
                 tokio::select! {
                     _ = &mut rx => break,
                     res = listener.accept() => {
                         match res {
                             Ok((client, _addr)) => {
+                                let Ok(permit) = limit.clone().try_acquire_owned() else {
+                                    drop(client);
+                                    continue;
+                                };
                                 let _ = client.set_nodelay(true);
                                 tokio::spawn(async move {
                                     handle_client(client, chunk).await;
+                                    drop(permit);
                                 });
                             }
                             Err(_) => {
@@ -215,6 +221,9 @@ async fn read_first_tls_record(client: &mut TcpStream) -> Vec<u8> {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     first_flight.extend_from_slice(&buf[..n]);
+                    if first_flight.len() > 65536 {
+                        break;
+                    }
                     if first_flight.len() >= 5 && first_flight[0] == 0x16 {
                         let rec_len = u16::from_be_bytes([first_flight[3], first_flight[4]]) as usize;
                         if first_flight.len() >= 5 + rec_len {
@@ -234,25 +243,50 @@ async fn write_and_close(client: &mut TcpStream, resp: &[u8]) {
     let _ = client.shutdown().await;
 }
 
-async fn handle_connect(mut client: TcpStream, target: String, chunk: usize) {
-    let (host, port) = match target.rsplit_once(':') {
-        Some((h, p)) if !h.is_empty() => match p.parse::<u16>() {
-            Ok(p) if p > 0 => (h.to_string(), p),
-            _ => {
-                write_and_close(&mut client, b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
-                return;
-            }
-        },
-        _ => {
-            write_and_close(&mut client, b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
-            return;
+/// CONNECT hedefini ayrıştırır: `example.com:443` ya da `[2606:...]:443`.
+fn parse_connect_target(target: &str) -> Option<(String, u16)> {
+    let t = target.trim();
+    if let Some(rest) = t.strip_prefix('[') {
+        let (h, tail) = rest.split_once(']')?;
+        let p = tail.strip_prefix(':')?.parse::<u16>().ok()?;
+        if h.is_empty() || p == 0 {
+            return None;
         }
-    };
+        return Some((h.to_string(), p));
+    }
+    let (h, p) = t.rsplit_once(':')?;
+    let p = p.parse::<u16>().ok()?;
+    if h.is_empty() || p == 0 || h.contains(':') {
+        return None;
+    }
+    Some((h.to_string(), p))
+}
 
-    let ips = dns::resolve(&host).await;
+fn valid_connect_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_' || b == b':')
+}
+
+async fn handle_connect(mut client: TcpStream, target: String, chunk: usize) {
+    let Some((host, port)) = parse_connect_target(&target) else {
+        write_and_close(&mut client, b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        return;
+    };
+    if !valid_connect_host(&host) {
+        write_and_close(&mut client, b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        return;
+    }
+
+    let resolved = dns::resolve(&host).await;
+    // Özel, döngüel, bağlantı-yerel ve ayrılmış adreslere proxy üzerinden
+    // erişim reddedilir (SSRF koruması).
+    let ips: Vec<IpAddr> = resolved.into_iter().filter(|ip| !tls::is_forbidden_ip(*ip)).collect();
     if ips.is_empty() {
-        util::log(&format!("Çözünemedi: {host}"));
-        write_and_close(&mut client, b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+        util::log(&format!("Çözünemedi ya da yasak adres: {host}"));
+        write_and_close(&mut client, b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
         return;
     }
 
@@ -507,26 +541,7 @@ async fn handle_connect(mut client: TcpStream, target: String, chunk: usize) {
     let sni_name = sni::pick_sni(&host, &ips, chunk).await;
 
     // İlk uçuş: tarayıcının ClientHello'su.
-    let mut first_flight: Vec<u8> = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut buf = vec![0u8; util::BUF_SIZE];
-        loop {
-            match client.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    first_flight.extend_from_slice(&buf[..n]);
-                    if first_flight.len() >= 5 && first_flight[0] == 0x16 {
-                        let rec_len =
-                            u16::from_be_bytes([first_flight[3], first_flight[4]]) as usize;
-                        if first_flight.len() >= 5 + rec_len {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    })
-    .await;
+    let first_flight = read_first_tls_record(&mut client).await;
 
     let mut sent_first = false;
     if sni_name != host
@@ -557,7 +572,8 @@ async fn pump_both(client: TcpStream, upstream: TcpStream) {
             match tokio::time::timeout(TUNNEL_IDLE_TIMEOUT, cr.read(&mut buf)).await {
                 Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
                 Ok(Ok(n)) => {
-                    if uw.write_all(&buf[..n]).await.is_err() {
+                    let w = tokio::time::timeout(Duration::from_secs(60), uw.write_all(&buf[..n])).await;
+                    if !matches!(w, Ok(Ok(()))) {
                         break;
                     }
                 }
@@ -571,7 +587,8 @@ async fn pump_both(client: TcpStream, upstream: TcpStream) {
             match tokio::time::timeout(TUNNEL_IDLE_TIMEOUT, ur.read(&mut buf)).await {
                 Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
                 Ok(Ok(n)) => {
-                    if cw.write_all(&buf[..n]).await.is_err() {
+                    let w = tokio::time::timeout(Duration::from_secs(60), cw.write_all(&buf[..n])).await;
+                    if !matches!(w, Ok(Ok(()))) {
                         break;
                     }
                 }
@@ -606,91 +623,221 @@ pub async fn send_fragmented(stream: &mut TcpStream, data: &[u8], chunk: usize) 
     }
 }
 
-async fn handle_plain_http(mut client: TcpStream, first: Vec<u8>, chunk: usize) {
-    let mut headers = first;
-    while util::find_sub(&headers, b"\r\n\r\n").is_none() {
-        let mut buf = vec![0u8; util::BUF_SIZE];
-        match client.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => headers.extend_from_slice(&buf[..n]),
+struct PlainReq {
+    method: String,
+    host: String,
+    port: u16,
+    path: String,
+    rewritten: Vec<u8>,
+}
+
+fn split_host_port(raw: &str, default_port: u16) -> Option<(String, u16)> {
+    let h = raw.trim();
+    if let Some(rest) = h.strip_prefix('[') {
+        let (ip, tail) = rest.split_once(']')?;
+        let port = match tail {
+            "" => default_port,
+            _ => tail.strip_prefix(':')?.parse::<u16>().ok()?,
+        };
+        if ip.is_empty() || port == 0 {
+            return None;
         }
-        if headers.len() > (1 << 20) {
-            break;
+        return Some((ip.to_string(), port));
+    }
+    match h.rsplit_once(':') {
+        Some((name, p)) => {
+            if name.contains(':') {
+                return None;
+            }
+            let port = p.parse::<u16>().ok()?;
+            if name.is_empty() || port == 0 {
+                return None;
+            }
+            Some((name.to_string(), port))
+        }
+        None => {
+            if h.is_empty() {
+                None
+            } else {
+                Some((h.to_string(), default_port))
+            }
         }
     }
-    let sep = match util::find_sub(&headers, b"\r\n\r\n") {
-        Some(i) => i + 4,
-        None => {
-            let _ = client.shutdown().await;
+}
+
+fn parse_plain_request(head: &[u8]) -> Result<PlainReq, ()> {
+    let text = std::str::from_utf8(head).map_err(|_| ())?;
+    let mut lines = text.split("\r\n");
+    let first_line = lines.next().ok_or(())?;
+    let mut it = first_line.splitn(3, ' ');
+    let (Some(method), Some(target), Some(version)) = (it.next(), it.next(), it.next()) else {
+        return Err(());
+    };
+    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return Err(());
+    }
+    let method = method.to_string();
+    let target = target.to_string();
+    let version = version.to_string();
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut has_te = false;
+    let mut cl_values: Vec<String> = Vec::new();
+    let mut host_header: Option<String> = None;
+    for line in lines {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return Err(()); // eski satır kıvırma (obs-fold) kabul edilmez
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = line.split_once(':').ok_or(())?;
+        let name = name.trim();
+        if name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        {
+            return Err(());
+        }
+        let value = value.trim().to_string();
+        if value.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+            return Err(());
+        }
+        let low = name.to_ascii_lowercase();
+        if low == "host" {
+            if host_header.is_some() {
+                return Err(());
+            }
+            host_header = Some(value.clone());
+        } else if low == "transfer-encoding" {
+            has_te = true;
+        } else if low == "content-length" {
+            cl_values.push(value.clone());
+        }
+        headers.push((low, value));
+    }
+    // TE + CL birleşimi istek kaçakçılığına (smuggling) açıktır; reddedilir.
+    if has_te && !cl_values.is_empty() {
+        return Err(());
+    }
+    if cl_values.len() > 1 && cl_values.iter().any(|v| v != &cl_values[0]) {
+        return Err(());
+    }
+    if let Some(v) = cl_values.first() {
+        if !v.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(());
+        }
+    }
+
+    let (host, port, path) = if target.starts_with("http://") || target.starts_with("https://") {
+        let (h, p, path, secure) = util::split_url(&target).ok_or(())?;
+        if secure {
+            return Err(());
+        }
+        (h, p, path)
+    } else {
+        if !target.starts_with('/') {
+            return Err(());
+        }
+        let hh = host_header.as_deref().ok_or(())?;
+        let (h, p) = split_host_port(hh, 80).ok_or(())?;
+        (h, p, target.clone())
+    };
+    if !valid_connect_host(&host) || path.bytes().any(|b| b < 0x21 || b == 0x7f) {
+        return Err(());
+    }
+
+    let mut rewritten = format!("{method} {path} {version}\r\n").into_bytes();
+    let host_out = if port == 80 {
+        if host.contains(':') { format!("[{host}]") } else { host.clone() }
+    } else if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    for (low, value) in &headers {
+        // Atlama başlıkları ve istemci bağlantı yönetimi hedefe taşınmaz.
+        if matches!(
+            low.as_str(),
+            "proxy-connection" | "proxy-authorization" | "connection" | "keep-alive" | "host"
+        ) {
+            continue;
+        }
+        rewritten.extend_from_slice(format!("{low}: {value}\r\n").as_bytes());
+    }
+    // Her istek kendi TCP bağlantısında taşınır: tek sokette farklı sitelerin
+    // art arda gelmesi (keep-alive karışması) önlenir.
+    rewritten.extend_from_slice(format!("host: {host_out}\r\nconnection: close\r\n\r\n").as_bytes());
+    Ok(PlainReq { method, host, port, path, rewritten })
+}
+
+async fn handle_plain_http(mut client: TcpStream, first: Vec<u8>, chunk: usize) {
+    let _ = chunk;
+    let mut headers = first;
+    let _ = tokio::time::timeout(util::CLIENT_FIRST_TIMEOUT, async {
+        while util::find_sub(&headers, b"\r\n\r\n").is_none() {
+            if headers.len() > 65536 {
+                break;
+            }
+            let mut buf = vec![0u8; util::BUF_SIZE];
+            match client.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => headers.extend_from_slice(&buf[..n]),
+            }
+        }
+    })
+    .await;
+    let Some(i) = util::find_sub(&headers, b"\r\n\r\n") else {
+        write_and_close(&mut client, b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        return;
+    };
+    let sep = i + 4;
+    let req = match parse_plain_request(&headers[..i]) {
+        Ok(r) => r,
+        Err(_) => {
+            write_and_close(&mut client, b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             return;
         }
     };
-    let head_txt = String::from_utf8_lossy(&headers[..sep - 4]).to_string();
-    let mut lines: Vec<String> = head_txt.split("\r\n").map(|s| s.to_string()).collect();
-    if lines.is_empty() {
-        return;
-    }
-    let mut first_parts = lines[0].splitn(3, ' ');
-    let (Some(method), Some(url), Some(version)) = (first_parts.next(), first_parts.next(), first_parts.next()) else {
-        return;
-    };
-    let method = method.to_string();
-    let url = url.to_string();
-    let version = version.to_string();
-    let mut host = String::new();
-    for line in &lines[1..] {
-        if line.to_ascii_lowercase().starts_with("host:") {
-            host = line.split_once(':').map(|(_, v)| v.trim()).unwrap_or("").to_string();
-            break;
-        }
-    }
-    if host.is_empty() {
-        write_and_close(&mut client, b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
-        return;
-    }
-    let path = if url.starts_with("http://") || url.starts_with("https://") {
-        util::split_url(&url).map(|(_, _, p, _)| p).unwrap_or_else(|| "/".into())
-    } else {
-        url.clone()
-    };
-    lines[0] = format!("{method} {path} {version}");
-    // Proxy'ye özel başlıklar hedefe sızmasın (parmak izi/iz bırakmaz).
-    lines = std::iter::once(lines.remove(0))
-        .chain(lines.into_iter().filter(|l| {
-            let low = l.to_ascii_lowercase();
-            !low.starts_with("proxy-connection:") && !low.starts_with("proxy-authorization:")
-        }))
-        .collect();
-    let mut rewritten = lines.join("\r\n").into_bytes();
-    rewritten.extend_from_slice(b"\r\n\r\n");
+    let mut rewritten = req.rewritten.clone();
     if headers.len() > sep {
         rewritten.extend_from_slice(&headers[sep..]);
     }
 
-    if tunnel::available() && tunnel::all_enabled() && !host.ends_with(".workers.dev") {
-        let code = if method == "GET" || method == "HEAD" {
+    if tunnel::available() && tunnel::all_enabled() && !req.host.ends_with(".workers.dev") {
+        let code = if req.method == "GET" || req.method == "HEAD" {
             "301 Moved Permanently"
         } else {
             "308 Permanent Redirect"
         };
-        let loc = format!("https://{host}{path}");
+        let host_out = if req.host.contains(':') { format!("[{}]", req.host) } else { req.host.clone() };
+        let loc = format!("https://{host_out}{}", req.path);
         let resp = format!(
             "HTTP/1.1 {code}\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
         let _ = client.write_all(resp.as_bytes()).await;
         util::log(&format!(
-            "HTTP {method} {host}{path} -> HTTPS'e yönlendirildi (gizlilik kipi)"
+            "HTTP {} {}{} -> HTTPS'e yönlendirildi (gizlilik kipi)",
+            req.method, req.host, req.path
         ));
         let _ = client.shutdown().await;
         return;
     }
 
+    let ips: Vec<IpAddr> = dns::resolve(&req.host)
+        .await
+        .into_iter()
+        .filter(|ip| !tls::is_forbidden_ip(*ip))
+        .collect();
+    if ips.is_empty() {
+        write_and_close(&mut client, b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
+        return;
+    }
     let mut upstream: Option<TcpStream> = None;
     let mut used_ip: Option<IpAddr> = None;
-    for addr in dns::resolve(&host).await {
+    for addr in ips {
         if let Ok(Ok(s)) = tokio::time::timeout(
             util::CONNECT_TIMEOUT,
-            TcpStream::connect(SocketAddr::new(addr, 80)),
+            TcpStream::connect(SocketAddr::new(addr, req.port)),
         )
         .await
         {
@@ -707,8 +854,7 @@ async fn handle_plain_http(mut client: TcpStream, first: Vec<u8>, chunk: usize) 
     let _ = upstream.set_nodelay(true);
     // Düz HTTP'de parçalama anlamsız: yalnız TLS için.
     send_fragmented(&mut upstream, &rewritten, 0).await;
-    let _ = chunk;
-    util::log(&format!("HTTP {method} {host}{path} (ip {ip})"));
+    util::log(&format!("HTTP {} {}{} (ip {ip})", req.method, req.host, req.path));
     pump_both(client, upstream).await;
 }
 

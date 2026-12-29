@@ -62,12 +62,14 @@ pub fn build_client_hello(host: &str) -> Vec<u8> {
     }
     exts.extend_from_slice(&tls_ext(0x000A, &groups_ext));
     exts.extend_from_slice(&tls_ext(0x000B, &[0x01, 0x00]));
+    // supported_versions: TLS 1.3 ve 1.2 sunulur (TLS 1.3 zorunlu sunucular yanıt versin).
+    exts.extend_from_slice(&tls_ext(0x002B, &[0x04, 0x03, 0x04, 0x03, 0x03]));
     exts.extend_from_slice(&tls_ext(0x000D, &sig_algs_ext));
     exts.extend_from_slice(&tls_ext(0x0017, &[]));
     exts.extend_from_slice(&tls_ext(0xFF01, &[0x00]));
 
     let mut suites = Vec::new();
-    for c in [0xC02Fu16, 0xC02C, 0xC030, 0xC02D, 0x009F, 0x009E] {
+    for c in [0x1301u16, 0x1302, 0x1303, 0xC02F, 0xC02C, 0xC030, 0xC02D, 0x009F, 0x009E] {
         suites.extend_from_slice(&c.to_be_bytes());
     }
     let mut random = [0u8; 32];
@@ -189,7 +191,13 @@ pub async fn cert_safe_sni(ip: IpAddr, alt: &str, host: &str) -> bool {
         return hit;
     }
     let ok = match crate::tls::probe_http(ip, alt, host, BLOCK_PROBE_TIMEOUT).await {
-        Ok((_, _, _, sans)) => sans.iter().any(|s| host_matches_san(host, s)),
+        Ok((_, _, issuer, sans)) => {
+            let iss = issuer.to_uppercase();
+            !issuer.is_empty()
+                && !iss.contains("MEB")
+                && !iss.contains("M.E.B")
+                && sans.iter().any(|s| host_matches_san(host, s))
+        }
         Err(_) => false,
     };
     CERTS.set(&key, ok, CERT_CACHE_TTL);
@@ -250,6 +258,11 @@ pub fn rewrite_client_hello_sni(hello: &[u8], new_sni: &str) -> Option<Vec<u8>> 
         let elen = u16::from_be_bytes([exts[q + 2], exts[q + 3]]) as usize;
         let data = exts.get(q + 4..q + 4 + elen)?;
         q += 4 + elen;
+        // TLS 1.3 oturum devamı (pre_shared_key): binder MAC ClientHello'nun
+        // tamamı üzerinden hesaplandığından SNI değişikliği el sıkışmayı bozar.
+        if etype == 0x0029 {
+            return None;
+        }
         if etype == 0x0000 && !sni_found {
             let mut nd = Vec::new();
             nd.extend_from_slice(&((name.len() + 3) as u16).to_be_bytes());

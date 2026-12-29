@@ -27,6 +27,9 @@ struct Args {
     /// ClientHello parça boyutu, bayt (varsayılan: 8; 0 = kapalı)
     #[arg(long, default_value_t = 8)]
     chunk: usize,
+    /// port doluysa yedek port adaylarına otomatik geç
+    #[arg(long = "yedek-port", hide = true)]
+    yedek_port: bool,
     /// başlatırken Firefox + masaüstü proxy'ini otomatik ayarla
     #[arg(long)]
     sistem: bool,
@@ -57,6 +60,9 @@ struct Args {
     /// yerel CA'yı sistem/Firefox/Chrome güvenine ekle (root)
     #[arg(long = "trust-kur", hide = true)]
     trust_kur: bool,
+    /// bu kullanıcının yerel CA'sını hazırla (kurulum betiği çağırır)
+    #[arg(long = "ca-hazirla", hide = true)]
+    ca_hazirla: bool,
     /// yerel CA ve yaprak sertifika üretimini sına (tanılama)
     #[arg(long = "ca-sina", hide = true)]
     ca_sina: bool,
@@ -227,8 +233,30 @@ async fn dur_command(args: Vec<String>) {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn build_rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio çalışma zamanı")
+}
+
+/// `--gui` çağrısını yetki taşımayan ayrı arayüz ikilisine devreder.
+fn delegate_gui() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let gui_bin = dir.join("mebbypass-gui");
+            if gui_bin.is_file() {
+                use std::os::unix::process::CommandExt;
+                let err = std::process::Command::new(&gui_bin).exec();
+                eprintln!("arayüz başlatılamadı: {err}");
+                return;
+            }
+        }
+    }
+    gui::run();
+}
+
+fn main() {
     tls::ensure_provider();
     let argv0 = std::env::args().next().unwrap_or_default();
     if argv0.contains("mebbypass-gui") {
@@ -236,21 +264,41 @@ async fn main() {
         return;
     }
     if argv0.contains("mebbypass-dur") {
+        let rt = build_rt();
         let rest: Vec<String> = std::env::args().skip(1).collect();
-        dur_command(rest).await;
+        rt.block_on(dur_command(rest));
         return;
     }
     let args = Args::parse();
     if args.gui {
-        gui::run();
-        return;
-    }
-    if args.bekci {
-        guard::run_guard().await;
+        delegate_gui();
         return;
     }
     if let Some(reason) = args.korumaci_geri_al {
         guard::rollback_cli(&reason);
+        return;
+    }
+    if args.ca_hazirla {
+        match fronting::ensure_ca() {
+            Ok(()) => return,
+            Err(e) => {
+                eprintln!("CA hazırlanamadı: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.trust_kur {
+        let ok = fronting::install_trust_if_root();
+        println!("yerel sertifika güveni: {}", if ok { "eklendi" } else { "eklenemedi (root değil)" });
+        return;
+    }
+    let rt = build_rt();
+    rt.block_on(async_main(args));
+}
+
+async fn async_main(args: Args) {
+    if args.bekci {
+        guard::run_guard().await;
         return;
     }
     if args.guncelle_bekci {
@@ -259,11 +307,6 @@ async fn main() {
     }
     if args.guncelle {
         std::process::exit(update::run_cli().await);
-    }
-    if args.trust_kur {
-        let ok = fronting::install_trust_if_root();
-        println!("yerel sertifika güveni: {}", if ok { "eklendi" } else { "eklenemedi (root değil ya da CA yok)" });
-        return;
     }
     if args.ca_sina {
         match fronting::ensure_ca() {
@@ -299,7 +342,7 @@ async fn main() {
         std::process::exit(code);
     }
 
-    let auto_port = args.port.is_none();
+    let auto_port = args.port.is_none() || args.yedek_port;
     let requested = args.port.unwrap_or(util::DEFAULT_PORT);
     let mut server = Server::new(requested, args.chunk, auto_port, true);
     match server.start().await {
@@ -343,12 +386,10 @@ async fn main() {
     let mut sigterm = signal(SignalKind::terminate()).ok();
     let mut sighup = signal(SignalKind::hangup()).ok();
     let mut sigint = signal(SignalKind::interrupt()).ok();
-    loop {
-        tokio::select! {
-            _ = sigterm.as_mut().unwrap().recv(), if sigterm.is_some() => { println!("\nSinyal alındı, kapatılıyor..."); break; }
-            _ = sighup.as_mut().unwrap().recv(), if sighup.is_some() => { println!("\nSinyal alındı, kapatılıyor..."); break; }
-            _ = sigint.as_mut().unwrap().recv(), if sigint.is_some() => { println!("\nKapatılıyor..."); break; }
-        }
+    tokio::select! {
+        _ = sigterm.as_mut().unwrap().recv(), if sigterm.is_some() => { println!("\nSinyal alındı, kapatılıyor..."); }
+        _ = sighup.as_mut().unwrap().recv(), if sighup.is_some() => { println!("\nSinyal alındı, kapatılıyor..."); }
+        _ = sigint.as_mut().unwrap().recv(), if sigint.is_some() => { println!("\nKapatılıyor..."); }
     }
     server.stop().await;
     if args.sistem {

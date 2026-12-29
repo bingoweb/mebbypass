@@ -120,6 +120,44 @@ pub fn set_firefox_proxy(port: u16, on: bool) {
     util::log(&format!("Firefox/gsettings proxy: 127.0.0.1:{port} (http+https+ftp)"));
 }
 
+/// Kullanıcı dosyasını sembolik bağlantıya dokunmadan, aynı dizinde geçici
+/// dosya + atomik yeniden adlandırmayla yazar (sembolik bağlantıysa reddeder).
+fn write_user_file(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Ok(md) = fs::symlink_metadata(path) {
+        if md.file_type().is_symlink() || !md.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "sembolik bağlantı ya da dosya değil"));
+        }
+    }
+    let parent = path.parent().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "dizin yok"))?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("dotfile");
+    let tmp = parent.join(format!(".{name}.mebbypass.tmp"));
+    let old = fs::metadata(path).ok();
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.flush()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = old.as_ref().map(|m| m.permissions().mode() & 0o777).unwrap_or(0o644);
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
+        }
+    }
+    if let Ok(md) = fs::symlink_metadata(path) {
+        if md.file_type().is_symlink() {
+            let _ = fs::remove_file(&tmp);
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "sembolik bağlantı"));
+        }
+    }
+    fs::rename(&tmp, path)
+}
+
 pub fn write_env_files(port: u16, on: bool) {
     let proxy_lines = [
         format!("export http_proxy=http://127.0.0.1:{port}"),
@@ -134,7 +172,8 @@ pub fn write_env_files(port: u16, on: bool) {
     let home = util::home_dir();
     for fn_name in ["profile", "bashrc"] {
         let path = home.join(format!(".{fn_name}"));
-        let exists = path.exists();
+        let exists = path.is_file()
+            && fs::symlink_metadata(&path).map(|m| m.is_file() && !m.file_type().is_symlink()).unwrap_or(false);
         if !exists && !on {
             continue;
         }
@@ -178,7 +217,7 @@ pub fn write_env_files(port: u16, on: bool) {
             new = format!("{}\n", out.join("\n"));
         }
         if new != content {
-            match fs::write(&path, &new) {
+            match write_user_file(&path, &new) {
                 Ok(_) => util::log(&format!(
                     "~/.{fn_name}: proxy env {}",
                     if on { "yazıldı" } else { "temizlendi" }
@@ -319,10 +358,22 @@ pub fn set_autostart(enable: bool) {
 
 // ------------------------------------------------------------- arka plan süreci
 
-pub fn spawn_background(port: u16, chunk: usize, sistem: bool) -> Result<i32, String> {
+/// Arka planda `mebbypass --sistem` başlatır. `auto_port` açıkken (`-p`
+/// sabitlenmez) proxy boş port adayını kendisi seçer; port dosyasındaki
+/// gerçek port beklenir.
+pub fn spawn_background(port: u16, auto_port: bool, chunk: usize, sistem: bool) -> Result<i32, String> {
     let exe = std::env::current_exe().map_err(|e| format!("çalıştırılabilir yol: {e}"))?;
+    // GUI ikilisi çalışıyorsa proxy ikilisine yönlendir (yetenekler yalnız proxy'de).
+    let exe = if exe.file_name().and_then(|n| n.to_str()) == Some("mebbypass-gui") {
+        exe.with_file_name("mebbypass")
+    } else {
+        exe
+    };
     let mut cmd = Command::new(exe);
     cmd.args(["-p", &port.to_string(), "--chunk", &chunk.to_string()]);
+    if auto_port {
+        cmd.arg("--yedek-port");
+    }
     if sistem {
         cmd.arg("--sistem");
     }
@@ -337,10 +388,13 @@ pub fn spawn_background(port: u16, chunk: usize, sistem: bool) -> Result<i32, St
     let pid = child.id() as i32;
     let _ = fs::create_dir_all(util::state_dir());
     let _ = fs::write(util::pid_file(), pid.to_string());
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
         if let Some(p) = util::read_trim(&util::port_file()) {
-            if p == port.to_string() {
+            let ok = auto_port
+                .then(|| p.parse::<u16>().map(|n| n > 0).unwrap_or(false))
+                .unwrap_or_else(|| p == port.to_string());
+            if ok {
                 return Ok(pid);
             }
         }
@@ -354,7 +408,7 @@ pub fn spawn_background(port: u16, chunk: usize, sistem: bool) -> Result<i32, St
         std::thread::sleep(Duration::from_millis(100));
     }
     Err(format!(
-        "arka plan süreci {port} portunu açamadı; log: {}",
+        "arka plan süreci portu açamadı; log: {}",
         util::log_file().display()
     ))
 }

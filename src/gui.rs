@@ -266,15 +266,21 @@ enum UiMsg {
     Stopped { note: String },
     TaniProgress(String),
     TaniDone(String),
-    TaniFailed(String),
     Notice(String),
-    RefreshSecurity,
+    Security(SecurityInfo),
+}
+
+#[derive(Clone, Copy)]
+struct SecurityInfo {
+    fw: bool,
+    cap: bool,
+    ff: bool,
+    chrome: bool,
 }
 
 struct TrayState {
     tx: glib::Sender<UiMsg>,
     running: bool,
-    port: u16,
     tooltip: String,
 }
 
@@ -373,7 +379,6 @@ struct UiState {
     fw_note: gtk::Label,
     btn_fw: gtk::Button,
     log_view: gtk::TextView,
-    log_hint: gtk::Label,
     tail_label: gtk::Label,
     tail_lines: RefCell<Vec<String>>,
     tx: glib::Sender<UiMsg>,
@@ -411,9 +416,25 @@ fn ff_policy_ok() -> bool {
 }
 
 fn chrome_policy_ok() -> bool {
-    fs::read_to_string("/etc/opt/chrome/policies/managed/mebbypass.json")
-        .map(|s| s.contains("disable_non_proxied_udp") && s.contains("QuicAllowed"))
-        .unwrap_or(false)
+    [
+        "/etc/opt/chrome/policies/managed/mebbypass.json",
+        "/etc/chromium/policies/managed/mebbypass.json",
+    ]
+    .iter()
+    .any(|p| {
+        fs::read_to_string(p)
+            .map(|s| s.contains("disable_non_proxied_udp") && s.contains("QuicAllowed"))
+            .unwrap_or(false)
+    })
+}
+
+fn gather_security() -> SecurityInfo {
+    SecurityInfo {
+        fw: firewall_active(),
+        cap: cap_ok(),
+        ff: ff_policy_ok(),
+        chrome: chrome_policy_ok(),
+    }
 }
 
 impl UiState {
@@ -446,6 +467,12 @@ impl UiState {
         self.tail_label.set_text(&joined);
         let Some(buf) = self.log_view.buffer() else { return };
         buf.insert(&mut buf.end_iter(), text);
+        // Günlük görünümü sınırlı tutulur (bellek büyümesin).
+        if buf.char_count() > 200_000 {
+            let mut start = buf.start_iter();
+            let mut end = buf.iter_at_offset(60_000);
+            buf.delete(&mut start, &mut end);
+        }
         if let Some(mark) = buf.create_mark(None, &buf.end_iter(), false) {
             self.log_view.scroll_to_mark(&mark, 0.0, true, 0.0, 1.0);
             buf.delete_mark(&mark);
@@ -587,18 +614,6 @@ impl UiState {
             }
         }
     }
-    fn show_notice(&self, msg: &str) {
-        let dlg = gtk::MessageDialog::new(
-            Some(&self.window),
-            gtk::DialogFlags::empty(),
-            gtk::MessageType::Info,
-            gtk::ButtonsType::Ok,
-            "Bilgi",
-        );
-        dlg.set_secondary_text(Some(msg));
-        dlg.run();
-        dlg.close();
-    }
     fn show_error(&self, msg: &str) {
         let dlg = gtk::MessageDialog::new(
             Some(&self.window),
@@ -611,12 +626,21 @@ impl UiState {
         dlg.run();
         dlg.close();
     }
+    /// systemctl/getcap çağrıları GTK iş parçacığını bloklamasın diye arka
+    /// planda toplanır; sonuç UiMsg::Security ile arayüze döner.
     fn update_security(&self) {
-        let fw = firewall_active();
-        set_badge(&self.fw_badge, fw);
-        set_badge(&self.cap_badge, cap_ok());
-        set_badge(&self.ff_badge, ff_policy_ok());
-        set_badge(&self.chrome_badge, chrome_policy_ok());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let info = gather_security();
+            let _ = tx.send(UiMsg::Security(info));
+        });
+    }
+    fn apply_security(&self, info: SecurityInfo) {
+        let fw = info.fw;
+        set_badge(&self.fw_badge, info.fw);
+        set_badge(&self.cap_badge, info.cap);
+        set_badge(&self.ff_badge, info.ff);
+        set_badge(&self.chrome_badge, info.chrome);
         self.fw_note.set_text(if fw {
             "Etkin: doğrudan internet, QUIC, WebRTC, IPv6 ve keyfi portlar kapalı; yalnız VPS relay ve işaretli tünel soketleri çıkabilir."
         } else {
@@ -660,6 +684,8 @@ impl UiState {
             row.pack_end(&rm, false, false, 0);
             self.relays_box.add(&row);
         }
+        // Yeni eklenen satırlar görünür olsun (show_all olmadan gizli kalır).
+        self.relays_box.show_all();
         self.update_chips();
     }
     fn refresh_all_settings(self: &Rc<Self>) {
@@ -699,24 +725,6 @@ impl UiState {
             }
         });
     }
-    fn kill_external(&self, pid: i32, port: u16) -> bool {
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
-        }
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while util::pid_alive(pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if util::pid_alive(pid) {
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        system::set_system(port, false);
-        self.append(&format!("[gui] arka plandaki proxy durduruldu (PID {pid})\n"));
-        true
-    }
     fn on_stop(self: &Rc<Self>) {
         self.btn_stop.set_sensitive(false);
         if self.internal_running() {
@@ -734,7 +742,7 @@ impl UiState {
         } else {
             let external = self.ext_pid.get() != 0 || external_running().0 != 0;
             if external {
-                if let Some((pid, port)) = {
+                let target = {
                     let (p, po) = external_running();
                     if p != 0 {
                         Some((p, po))
@@ -742,13 +750,35 @@ impl UiState {
                         let p = self.ext_pid.get();
                         if p != 0 { Some((p, self.ext_port.get())) } else { None }
                     }
-                } {
-                    self.kill_external(pid, port);
+                };
+                if let Some((pid, port)) = target {
+                    // Bekleme/sinyal GTK iş parçacığını bloklamaz.
+                    let tx = self.tx.clone();
+                    self.append(&format!("[gui] arka plandaki proxy durduruluyor (PID {pid})…\n"));
+                    std::thread::spawn(move || {
+                        unsafe {
+                            libc::kill(pid, libc::SIGTERM);
+                        }
+                        let deadline = Instant::now() + Duration::from_secs(4);
+                        while util::pid_alive(pid) && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        if util::pid_alive(pid) {
+                            unsafe {
+                                libc::kill(pid, libc::SIGKILL);
+                            }
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                        system::set_system(port, false);
+                        let _ = tx.send(UiMsg::Stopped {
+                            note: "Durduruldu — arka plandaki proxy durduruldu".into(),
+                        });
+                    });
+                } else {
+                    let note = "Durduruldu — arka plandaki proxy durduruldu";
+                    self.internal_port.set(0);
+                    self.set_stopped(note);
                 }
-                let note = "Durduruldu — arka plandaki proxy durduruldu";
-                self.internal_port.set(0);
-                self.set_stopped(note);
-                self.append("[gui] proxy durduruldu, sistem ayarları geri alındı\n");
             } else {
                 self.set_stopped("");
             }
@@ -859,29 +889,17 @@ impl UiState {
                     }
                 });
                 self.internal_port.set(0);
-                match system::spawn_background(port, chunk, sistem) {
+                // Yedek porta otomatik geçiş açık: port dolduysa proxy kendisi seçer.
+                match system::spawn_background(port, true, chunk, sistem) {
                     Ok(pid) => {
-                        util::log(&format!("Proxy arka planda sürüyor (PID {pid}, port {port})"));
+                        let real = util::read_trim(&util::port_file())
+                            .and_then(|s| s.parse::<u16>().ok())
+                            .unwrap_or(port);
+                        util::log(&format!("Proxy arka planda sürüyor (PID {pid}, port {real})"));
                     }
                     Err(e) => {
-                        let mut again = Server::new(port, chunk, true, true);
-                        match self.rt.block_on(again.start()) {
-                            Ok(()) => {
-                                let real = again.port;
-                                self.rt.block_on(async {
-                                    *self.server.lock().await = Some(again);
-                                });
-                                self.internal_port.set(real);
-                                self.set_running(real, sistem, false);
-                                self.show_error(&format!(
-                                    "Proxy arka planda başlatılamadı:\n{e}\n\nAyrıntı için log dosyasına bakın."
-                                ));
-                                return;
-                            }
-                            Err(_) => {
-                                self.set_stopped("Durduruldu — arka planda başlatılamadı");
-                            }
-                        }
+                        let _ = system::set_system(port, false);
+                        self.set_stopped("Durduruldu — arka planda başlatılamadı");
                         self.show_error(&format!(
                             "Proxy arka planda başlatılamadı:\n{e}\n\nAyrıntı için log dosyasına bakın."
                         ));
@@ -965,15 +983,11 @@ fn handle_msg(st: &Rc<UiState>, msg: UiMsg) -> glib::ControlFlow {
             st.btn_tani.set_sensitive(true);
             st.append(&format!("[gui] teşhis raporu: {path}\n"));
         }
-        UiMsg::TaniFailed(e) => {
-            st.btn_tani.set_sensitive(true);
-            st.append(&format!("[gui] teşhis hatası: {e}\n"));
-        }
         UiMsg::Notice(msg) => {
             st.append(&format!("[gui] {msg}\n"));
             st.update_security();
         }
-        UiMsg::RefreshSecurity => st.update_security(),
+        UiMsg::Security(info) => st.apply_security(info),
     }
     glib::ControlFlow::Continue
 }
@@ -1287,7 +1301,6 @@ fn build_sifir_page() -> SifirPage {
 struct GunlukPage {
     page: gtk::Box,
     log_view: gtk::TextView,
-    log_hint: gtk::Label,
     clear_btn: gtk::Button,
 }
 
@@ -1325,7 +1338,6 @@ fn build_gunluk_page() -> GunlukPage {
     GunlukPage {
         page: p_log,
         log_view,
-        log_hint,
         clear_btn,
     }
 }
@@ -1424,6 +1436,7 @@ pub fn run() {
 
     root.pack_start(&stack, true, true, 0);
 
+    #[allow(deprecated)]
     let (tx, rx) = glib::MainContext::channel::<UiMsg>(glib::Priority::default());
     let server: Arc<tokio::sync::Mutex<Option<Server>>> = Arc::new(tokio::sync::Mutex::new(None));
 
@@ -1458,7 +1471,6 @@ pub fn run() {
         fw_note: sifir.fw_note.clone(),
         btn_fw: sifir.btn_fw.clone(),
         log_view: gunluk.log_view.clone(),
-        log_hint: gunluk.log_hint.clone(),
         tail_label: genel.tail_label.clone(),
         tail_lines: RefCell::new(Vec::new()),
         tx: tx.clone(),
@@ -1482,7 +1494,6 @@ pub fn run() {
     let tray_state = TrayState {
         tx: tx.clone(),
         running: false,
-        port: 0,
         tooltip: "mebbypass — durduruldu (tık: menü)".into(),
     };
     let svc = ksni::TrayService::new(tray_state);
@@ -1503,15 +1514,21 @@ pub fn run() {
             if let Some(b) = st.log_view.buffer() {
                 b.set_text("");
             }
+            st.tail_lines.borrow_mut().clear();
+            st.tail_label.set_text("");
             st.log_offset.set(fs::metadata(util::log_file()).map(|m| m.len()).unwrap_or(0));
         });
         let st = state.clone();
         state.sw_auto.connect_state_set(move |_sw, active| {
-            system::set_autostart(active);
-            st.append(&format!(
-                "[gui] açılışta otomatik başlat: {}\n",
-                if active { "AÇIK" } else { "KAPALI" }
-            ));
+            // systemctl çağrısı GTK iş parçacığını bloklamaz.
+            let tx = st.tx.clone();
+            std::thread::spawn(move || {
+                system::set_autostart(active);
+                let _ = tx.send(UiMsg::Log(format!(
+                    "[gui] açılışta otomatik başlat: {}\n",
+                    if active { "AÇIK" } else { "KAPALI" }
+                )));
+            });
             glib::Propagation::Proceed
         });
         let st = state.clone();
